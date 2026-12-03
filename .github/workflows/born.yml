@@ -1,0 +1,218 @@
+name: Hard Reset History and Scaffold Files
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "repo-hard-reset"
+  cancel-in-progress: true
+
+on:
+  workflow_dispatch:
+
+jobs:
+  reset-and-scaffold:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Reset history and create fresh files
+        run: |
+          set -e
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B main
+          git checkout --orphan fresh_history
+
+          git rm -rf --ignore-unmatch -- . ':!.github/workflows'
+          find . -mindepth 1 -maxdepth 1 ! -name '.git' ! -name '.github' -exec rm -rf {} +
+
+          if [ -d .github ]; then
+            find .github -mindepth 1 ! -path '.github/workflows' ! -path '.github/workflows/*' -delete 2>/dev/null || true
+          fi
+
+          git commit --allow-empty -m "chore: reset history with empty commit"
+
+          node -e '
+            const fs = require("fs");
+            fs.mkdirSync("frontend/app", { recursive: true });
+            fs.mkdirSync("backend", { recursive: true });
+
+            fs.writeFileSync("frontend/package.json", JSON.stringify({
+              name: "ghpages-frontend",
+              version: "1.0.0",
+              private: true,
+              scripts: { build: "next build" },
+              dependencies: {
+                next: "14.2.15",
+                react: "18.3.1",
+                "react-dom": "18.3.1"
+              }
+            }, null, 2) + "\n");
+
+            fs.writeFileSync("frontend/next.config.mjs", [
+              "const repoName = process.env.GITHUB_REPOSITORY?.split(\"/\")[1] || \"\";",
+              "const isUserSite = repoName.endsWith(\".github.io\");",
+              "const basePath = !isUserSite && repoName ? `/${repoName}` : \"\";",
+              "",
+              "/** @type {import(\"next\").NextConfig} */",
+              "const nextConfig = {",
+              "  output: \"export\",",
+              "  images: { unoptimized: true },",
+              "  basePath,",
+              "  assetPrefix: basePath,",
+              "};",
+              "",
+              "export default nextConfig;",
+              ""
+            ].join("\n"));
+
+            fs.writeFileSync("frontend/app/layout.jsx", [
+              "export const metadata = {",
+              "  title: \"GitHub Pages + Temp Tunnel Backend\",",
+              "};",
+              "",
+              "export default function RootLayout({ children }) {",
+              "  return (",
+              "    <html lang=\"ru\">",
+              "      <body style={{ fontFamily: \"sans-serif\", padding: \"2rem\", maxWidth: 720 }}>",
+              "        {children}",
+              "      </body>",
+              "    </html>",
+              "  );",
+              "}",
+              ""
+            ].join("\n"));
+
+            fs.writeFileSync("frontend/app/page.jsx", [
+              "\"use client\";",
+              "import { useState, useEffect } from \"react\";",
+              "",
+              "export default function HomePage() {",
+              "  const [backendUrl, setBackendUrl] = useState(\"\");",
+              "  const [result, setResult] = useState(null);",
+              "  const [error, setError] = useState(\"\");",
+              "",
+              "  useEffect(() => {",
+              "    const saved = window.localStorage.getItem(\"temp_backend_url\") || \"\";",
+              "    setBackendUrl(saved);",
+              "  }, []);",
+              "",
+              "  const saveUrl = (val) => {",
+              "    setBackendUrl(val);",
+              "    window.localStorage.setItem(\"temp_backend_url\", val);",
+              "  };",
+              "",
+              "  const pingBackend = async () => {",
+              "    setError(\"\");",
+              "    setResult(null);",
+              "    const cleanUrl = backendUrl.trim().replace(/\\/+$/, \"\");",
+              "    if (!cleanUrl) {",
+              "      setError(\"Вставьте URL туннеля бэкенда (https://....trycloudflare.com)\");",
+              "      return;",
+              "    }",
+              "    try {",
+              "      const res = await fetch(`${cleanUrl}/api/ping`, {",
+              "        method: \"POST\",",
+              "        headers: { \"Content-Type\": \"application/json\" },",
+              "        body: JSON.stringify({ from: \"github-pages\", time: new Date().toISOString() }),",
+              "      });",
+              "      const data = await res.json();",
+              "      setResult(JSON.stringify(data, null, 2));",
+              "    } catch (e) {",
+              "      setError(`Ошибка запроса: ${e.message}`);",
+              "    }",
+              "  };",
+              "",
+              "  return (",
+              "    <main>",
+              "      <h1>Фронт на GitHub Pages + временный бэкенд через туннель</h1>",
+              "      <p>Вставьте актуальный URL туннеля из лога/Summary GitHub Actions:</p>",
+              "      <input",
+              "        type=\"text\"",
+              "        value={backendUrl}",
+              "        onChange={(e) => saveUrl(e.target.value)}",
+              "        placeholder=\"https://xxxx.trycloudflare.com\"",
+              "        style={{ width: \"100%\", padding: \"8px\", marginBottom: \"12px\" }}",
+              "      />",
+              "      <button onClick={pingBackend} style={{ padding: \"10px 16px\", cursor: \"pointer\" }}>",
+              "        Отправить запрос на бэкенд",
+              "      </button>",
+              "      {error && <p style={{ color: \"crimson\", marginTop: \"1rem\" }}>{error}</p>}",
+              "      {result && (",
+              "        <pre style={{ background: \"#f4f4f4\", padding: \"1rem\", marginTop: \"1rem\" }}>",
+              "          {result}",
+              "        </pre>",
+              "      )}",
+              "    </main>",
+              "  );",
+              "}",
+              ""
+            ].join("\n"));
+
+            fs.writeFileSync("backend/server.mjs", [
+              "import http from \"node:http\";",
+              "",
+              "const port = process.env.PORT || 4000;",
+              "",
+              "const server = http.createServer((req, res) => {",
+              "  res.setHeader(\"Access-Control-Allow-Origin\", \"*\");",
+              "  res.setHeader(\"Access-Control-Allow-Methods\", \"GET, POST, OPTIONS\");",
+              "  res.setHeader(\"Access-Control-Allow-Headers\", \"Content-Type\");",
+              "",
+              "  if (req.method === \"OPTIONS\") {",
+              "    res.writeHead(204);",
+              "    res.end();",
+              "    return;",
+              "  }",
+              "",
+              "  if (req.url === \"/api/ping\" && req.method === \"GET\") {",
+              "    res.writeHead(200, { \"Content-Type\": \"application/json\" });",
+              "    res.end(JSON.stringify({ ok: true, time: new Date().toISOString() }));",
+              "    return;",
+              "  }",
+              "",
+              "  if (req.url === \"/api/ping\" && req.method === \"POST\") {",
+              "    let raw = \"\";",
+              "    req.on(\"data\", (chunk) => { raw += chunk; });",
+              "    req.on(\"end\", () => {",
+              "      let parsed = {};",
+              "      try { parsed = raw ? JSON.parse(raw) : {}; } catch {}",
+              "      res.writeHead(200, { \"Content-Type\": \"application/json\" });",
+              "      res.end(JSON.stringify({",
+              "        ok: true,",
+              "        received: parsed,",
+              "        handledBy: \"temporary-tunnel-backend\",",
+              "        time: new Date().toISOString(),",
+              "      }));",
+              "    });",
+              "    return;",
+              "  }",
+              "",
+              "  res.writeHead(404, { \"Content-Type\": \"application/json\" });",
+              "  res.end(JSON.stringify({ error: \"Not found\" }));",
+              "});",
+              "",
+              "server.listen(port, \"127.0.0.1\", () => {",
+              "  console.log(`Temporary backend listening on http://127.0.0.1:${port}`);",
+              "});",
+              ""
+            ].join("\n"));
+          '
+
+          git add frontend/ backend/
+          git commit -m "chore: scaffold fresh frontend and backend"
+          git branch -D main
+          git branch -m main
+          git push --force origin main

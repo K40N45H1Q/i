@@ -1,0 +1,314 @@
+name: GitHub Pages + Tunnel Backend (Auto-redeploy)
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "ghpages-tunnel-backend"
+  cancel-in-progress: true
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '.github/workflows/**'
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: 'Сколько минут держать временный бэкенд-туннель открытым (макс. 350)'
+        required: true
+        default: '10'
+        type: string
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Create starter files only if missing
+        run: |
+          CREATED=0
+
+          if [ ! -f frontend/package.json ]; then
+            mkdir -p frontend/app
+            CREATED=1
+
+            cat << 'EOF' > frontend/package.json
+            {
+              "name": "ghpages-frontend",
+              "version": "1.0.0",
+              "private": true,
+              "scripts": {
+                "build": "next build"
+              },
+              "dependencies": {
+                "next": "14.2.15",
+                "react": "18.3.1",
+                "react-dom": "18.3.1"
+              }
+            }
+            EOF
+          fi
+
+          if [ ! -f frontend/next.config.mjs ]; then
+            mkdir -p frontend
+            CREATED=1
+
+            cat << 'EOF' > frontend/next.config.mjs
+            const repoName = process.env.GITHUB_REPOSITORY?.split('/')[1] || '';
+            const isUserSite = repoName.endsWith('.github.io');
+            const basePath = !isUserSite && repoName ? `/${repoName}` : '';
+
+            /** @type {import('next').NextConfig} */
+            const nextConfig = {
+              output: 'export',
+              images: { unoptimized: true },
+              basePath,
+              assetPrefix: basePath,
+            };
+
+            export default nextConfig;
+            EOF
+          fi
+
+          if [ ! -f frontend/app/layout.jsx ]; then
+            mkdir -p frontend/app
+            CREATED=1
+
+            cat << 'EOF' > frontend/app/layout.jsx
+            export const metadata = {
+              title: 'GitHub Pages + Temp Tunnel Backend',
+            };
+
+            export default function RootLayout({ children }) {
+              return (
+                <html lang="ru">
+                  <body style={{ fontFamily: 'sans-serif', padding: '2rem', maxWidth: 720 }}>
+                    {children}
+                  </body>
+                </html>
+              );
+            }
+            EOF
+          fi
+
+          if [ ! -f frontend/app/page.jsx ]; then
+            mkdir -p frontend/app
+            CREATED=1
+
+            cat << 'EOF' > frontend/app/page.jsx
+            'use client';
+            import { useState, useEffect } from 'react';
+
+            export default function HomePage() {
+              const [backendUrl, setBackendUrl] = useState('');
+              const [result, setResult] = useState(null);
+              const [error, setError] = useState('');
+
+              useEffect(() => {
+                const saved = window.localStorage.getItem('temp_backend_url') || '';
+                setBackendUrl(saved);
+              }, []);
+
+              const saveUrl = (val) => {
+                setBackendUrl(val);
+                window.localStorage.setItem('temp_backend_url', val);
+              };
+
+              const pingBackend = async () => {
+                setError('');
+                setResult(null);
+                const cleanUrl = backendUrl.trim().replace(/\/+$/, '');
+                if (!cleanUrl) {
+                  setError('Вставьте URL туннеля бэкенда (https://....trycloudflare.com)');
+                  return;
+                }
+                try {
+                  const res = await fetch(`${cleanUrl}/api/ping`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ from: 'github-pages', time: new Date().toISOString() }),
+                  });
+                  const data = await res.json();
+                  setResult(JSON.stringify(data, null, 2));
+                } catch (e) {
+                  setError(`Ошибка запроса: ${e.message}`);
+                }
+              };
+
+              return (
+                <main>
+                  <h1>Фронт на GitHub Pages + временный бэкенд через туннель</h1>
+                  <p>Вставьте актуальный URL туннеля из лога/Summary GitHub Actions:</p>
+                  <input
+                    type="text"
+                    value={backendUrl}
+                    onChange={(e) => saveUrl(e.target.value)}
+                    placeholder="https://xxxx.trycloudflare.com"
+                    style={{ width: '100%', padding: '8px', marginBottom: '12px' }}
+                  />
+                  <button onClick={pingBackend} style={{ padding: '10px 16px', cursor: 'pointer' }}>
+                    Отправить запрос на бэкенд
+                  </button>
+                  {error && <p style={{ color: 'crimson', marginTop: '1rem' }}>{error}</p>}
+                  {result && (
+                    <pre style={{ background: '#f4f4f4', padding: '1rem', marginTop: '1rem' }}>
+                      {result}
+                    </pre>
+                  )}
+                </main>
+              );
+            }
+            EOF
+          fi
+
+          if [ ! -f backend/server.mjs ]; then
+            mkdir -p backend
+            CREATED=1
+
+            cat << 'EOF' > backend/server.mjs
+            import http from 'node:http';
+
+            const port = process.env.PORT || 4000;
+
+            const server = http.createServer((req, res) => {
+              res.setHeader('Access-Control-Allow-Origin', '*');
+              res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+              res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+              if (req.method === 'OPTIONS') {
+                res.writeHead(204);
+                res.end();
+                return;
+              }
+
+              if (req.url === '/api/ping' && req.method === 'GET') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: true, time: new Date().toISOString() }));
+                return;
+              }
+
+              if (req.url === '/api/ping' && req.method === 'POST') {
+                let raw = '';
+                req.on('data', (chunk) => { raw += chunk; });
+                req.on('end', () => {
+                  let parsed = {};
+                  try { parsed = raw ? JSON.parse(raw) : {}; } catch {}
+                  res.writeHead(200, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({
+                    ok: true,
+                    received: parsed,
+                    handledBy: 'temporary-tunnel-backend',
+                    time: new Date().toISOString(),
+                  }));
+                });
+                return;
+              }
+
+              res.writeHead(404, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Not found' }));
+            });
+
+            server.listen(port, '127.0.0.1', () => {
+              console.log(`Temporary backend listening on http://127.0.0.1:${port}`);
+            });
+            EOF
+          fi
+
+          echo "created=$CREATED" >> "$GITHUB_OUTPUT"
+        id: scaffold
+
+      - name: Commit newly created starter files if any
+        if: steps.scaffold.outputs.created == '1'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add frontend/ backend/
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: create missing starter files"
+            git push
+          fi
+
+      - name: Build static frontend for GitHub Pages
+        run: |
+          cd frontend
+          npm install
+          npm run build
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: './frontend/out'
+
+      - name: Deploy frontend to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Install cloudflared
+        run: |
+          curl -L --output cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i cloudflared.deb
+
+      - name: Start temporary backend and Cloudflared tunnel
+        run: |
+          node backend/server.mjs > backend.log 2>&1 &
+          BACKEND_PID=$!
+
+          for i in $(seq 1 20); do
+            if curl -s http://127.0.0.1:4000/api/ping > /dev/null; then
+              echo "Backend is ready on port 4000"
+              break
+            fi
+            sleep 1
+          done
+
+          cloudflared tunnel --url http://127.0.0.1:4000 > cloudflared.log 2>&1 &
+          TUNNEL_PID=$!
+
+          TUNNEL_URL=""
+          for i in $(seq 1 30); do
+            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' cloudflared.log | head -n 1 || true)
+            if [ -n "$TUNNEL_URL" ]; then
+              break
+            fi
+            sleep 1
+          done
+
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "Не удалось получить URL туннеля:"
+            cat cloudflared.log
+            exit 1
+          fi
+
+          echo "=========================================="
+          echo "PAGES URL: ${{ steps.deployment.outputs.page_url }}"
+          echo "BACKEND TUNNEL URL: $TUNNEL_URL"
+          echo "=========================================="
+
+          {
+            echo "### Редеплой завершён"
+            echo "- **Фронтенд (GitHub Pages):** ${{ steps.deployment.outputs.page_url }}"
+            echo "- **Временный бэкенд (через туннель):** \`$TUNNEL_URL\`"
+            echo "- **Эндпоинт проверки:** \`$TUNNEL_URL/api/ping\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          DURATION="${{ github.event.inputs.duration_minutes || '10' }}"
+          SLEEP_SECONDS=$(( DURATION * 60 ))
+          sleep "$SLEEP_SECONDS"
+
+          kill $TUNNEL_PID $BACKEND_PID 2>/dev/null || true
