@@ -106,10 +106,10 @@ export default function HomePage() {
           if (!response.ok) throw new Error(data.error?.message || 'Не удалось получить список моделей (' + response.status + ').');
           for (const item of data.models || []) {
             if (item.supportedGenerationMethods?.includes('generateContent') && item.name) {
-              available.push({
-                id: item.name.replace(/^models\//, ''),
-                label: item.displayName || item.name.replace(/^models\//, '')
-              });
+              const id = item.name.replace(/^models\//, '');
+              if (ALLOWED_MODELS.has(id)) {
+                available.push({ id, label: item.displayName || id });
+              }
             }
           }
           pageToken = data.nextPageToken || '';
