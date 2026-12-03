@@ -1,4 +1,4 @@
-name: Start CF Tunnel on Ubuntu
+name: Start VPN and CF Tunnel on Ubuntu
 
 on:
   workflow_dispatch:
@@ -12,6 +12,40 @@ jobs:
   tunnel:
     runs-on: ubuntu-latest
     steps:
+      - name: Connect OpenVPN
+        env:
+          OPENVPN_CONFIG: ${{ secrets.OPENVPN_CONFIG }}
+          OPENVPN_USERNAME: ${{ secrets.OPENVPN_USERNAME }}
+          OPENVPN_PASSWORD: ${{ secrets.OPENVPN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq openvpn curl iproute2
+          printf "%s\n" "$OPENVPN_CONFIG" > /tmp/client.ovpn
+          printf "%s\n%s\n" "$OPENVPN_USERNAME" "$OPENVPN_PASSWORD" > /tmp/auth.txt
+          chmod 600 /tmp/client.ovpn /tmp/auth.txt
+          sudo openvpn --config /tmp/client.ovpn --auth-user-pass /tmp/auth.txt --daemon --writepid /tmp/openvpn.pid --log /tmp/openvpn.log
+
+          OK=0
+          for i in $(seq 1 30); do
+            if ip -o link show | grep -qE 'tun|tap|utun|wg'; then
+              OK=1
+              break
+            fi
+            if curl -fsS --max-time 3 https://api.ipify.org >/dev/null 2>&1; then
+              OK=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$OK" -ne 1 ]; then
+            echo "OpenVPN failed to connect. Log:"
+            sudo cat /tmp/openvpn.log || true
+            exit 1
+          fi
+
+          echo "VPN up. Current egress IP: $(curl -fsS --max-time 5 https://api.ipify.org || echo unknown)"
+
       - name: Download cloudflared
         run: |
           set -euo pipefail
@@ -23,6 +57,13 @@ jobs:
       - name: Start tunnel
         run: |
           set -euo pipefail
+          cleanup() {
+            kill "${CF_PID:-}" 2>/dev/null || true
+            [ -f /tmp/openvpn.pid ] && sudo kill "$(cat /tmp/openvpn.pid)" 2>/dev/null || true
+            rm -f /tmp/client.ovpn /tmp/auth.txt
+          }
+          trap cleanup EXIT INT TERM
+
           LOCAL_URL="${{ inputs.local_url || 'http://127.0.0.1:8080' }}"
           : > /tmp/cf.log
           cloudflared tunnel --url "$LOCAL_URL" --no-autoupdate > /tmp/cf.log 2>&1 &
@@ -45,7 +86,7 @@ jobs:
 
           echo "Туннель запущен: $TUNNEL_URL"
           {
-            echo "### CF Tunnel активен"
+            echo "### VPN и CF Tunnel активны"
             echo "- **URL:** \`$TUNNEL_URL\`"
             echo "- **Target:** \`$LOCAL_URL\`"
           } >> "$GITHUB_STEP_SUMMARY"
