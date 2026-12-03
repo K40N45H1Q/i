@@ -110,7 +110,7 @@ export default function HomePage() {
           if (!response.ok) throw new Error(data.error?.message || 'Не удалось получить список моделей (' + response.status + ').');
           for (const item of data.models || []) {
             if (item.supportedGenerationMethods?.includes('generateContent') && item.name) {
-              const id = item.name.replace(/^models\\//, '');
+              const id = item.name.startsWith('models/') ? item.name.slice(7) : item.name;
               if (id.startsWith('gemini-')) candidates.push({ id, label: item.displayName || id });
             }
           }
