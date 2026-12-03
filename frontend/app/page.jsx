@@ -111,7 +111,17 @@ export default function HomePage() {
     if (!prompt || busy || !current) return;
     const chatId = active;
     const userMessage = { role: 'user', text: prompt };
-    const history = [...current.messages, userMessage];
+    const history = [
+      ...current.messages
+        .filter(message => message && typeof message === 'object')
+        .map(message => ({
+          role: message.role === 'user' ? 'user' : 'assistant',
+          text: String(message.text ?? message.content ?? '').slice(0, 12000)
+        }))
+        .filter(message => message.text.trim())
+        .slice(-39),
+      userMessage
+    ];
     setInput('');
     setError('');
     setBusy(true);
