@@ -35,29 +35,14 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Build static frontend
-        run: |
-          set -e
-          cd frontend
-          npm install
-          npm run build
-
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: './frontend/out'
-
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
-
       - name: Install cloudflared
         run: |
           set -e
           curl -fsSL --output cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
           sudo dpkg -i cloudflared.deb
 
-      - name: Start backend and tunnel
+      - name: Start backend, open tunnel, and export URL
+        id: tunnel
         run: |
           set -e
           node backend/server.mjs > backend.log 2>&1 &
@@ -89,20 +74,47 @@ jobs:
             exit 1
           fi
 
+          echo "BACKEND_PID=$BACKEND_PID" >> "$GITHUB_ENV"
+          echo "TUNNEL_PID=$TUNNEL_PID" >> "$GITHUB_ENV"
+          echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Build static frontend with tunnel URL
+        env:
+          NEXT_PUBLIC_BACKEND_URL: ${{ steps.tunnel.outputs.tunnel_url }}
+        run: |
+          set -e
+          cd frontend
+          npm install
+          npm run build
+          test -d out
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: './frontend/out'
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Keep backend and tunnel running until cancelled
+        run: |
+          set -e
+
           echo "=========================================="
           echo "PAGES URL: ${{ steps.deployment.outputs.page_url }}"
-          echo "BACKEND TUNNEL URL: $TUNNEL_URL"
+          echo "BACKEND TUNNEL URL: ${{ steps.tunnel.outputs.tunnel_url }}"
           echo "=========================================="
 
           {
             echo "### Деплой активен"
             echo "- **Фронтенд (GitHub Pages):** ${{ steps.deployment.outputs.page_url }}"
-            echo "- **Временный бэкенд (через туннель):** \`$TUNNEL_URL\`"
+            echo "- **Временный бэкенд (через туннель):** \`${{ steps.tunnel.outputs.tunnel_url }}\`"
             echo "- **Остановка:** нажмите **Cancel workflow** в GitHub Actions"
           } >> "$GITHUB_STEP_SUMMARY"
 
           cleanup() {
-            kill "$TUNNEL_PID" "$BACKEND_PID" 2>/dev/null || true
+            kill "${TUNNEL_PID:-}" "${BACKEND_PID:-}" 2>/dev/null || true
           }
           trap cleanup EXIT INT TERM
 
