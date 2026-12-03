@@ -1,148 +1,55 @@
-name: Deploy with OpenVPN and CF Tunnel
-
-permissions:
-  contents: read
-  pages: write
-  id-token: write
-
-concurrency:
-  group: "ghpages-vpn-cf-tunnel"
-  cancel-in-progress: true
+name: Start CF Tunnel
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'frontend/**'
-      - 'backend/**'
   workflow_dispatch:
+    inputs:
+      local_url:
+        description: "Локальный адрес сервиса (например, http://127.0.0.1:8080)"
+        required: false
+        default: "http://127.0.0.1:8080"
 
 jobs:
-  deploy:
+  tunnel:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-
-      - name: Connect OpenVPN
-        env:
-          OPENVPN_CONFIG: ${{ secrets.OPENVPN_CONFIG }}
-          OPENVPN_USERNAME: ${{ secrets.OPENVPN_USERNAME }}
-          OPENVPN_PASSWORD: ${{ secrets.OPENVPN_PASSWORD }}
+      - name: Install cloudflared from local .deb
         run: |
-          set -e
-          sudo apt-get update -qq && sudo apt-get install -y -qq openvpn curl iproute2
-          printf "%s\n" "$OPENVPN_CONFIG" > /tmp/client.ovpn
-          printf "%s\n%s\n" "$OPENVPN_USERNAME" "$OPENVPN_PASSWORD" > /tmp/auth.txt
-          chmod 600 /tmp/client.ovpn /tmp/auth.txt
-          sudo openvpn --config /tmp/client.ovpn --auth-user-pass /tmp/auth.txt --daemon --writepid /tmp/openvpn.pid --log /tmp/openvpn.log
-
-          OK=0
-          for i in $(seq 1 30); do
-            if ip -o link show | grep -qE 'tun|tap|utun|wg'; then
-              OK=1
-              break
-            fi
-            if curl -fsS --max-time 3 https://api.ipify.org >/dev/null 2>&1; then
-              OK=1
-              break
-            fi
-            sleep 1
-          done
-
-          if [ "$OK" -ne 1 ]; then
-            echo "OpenVPN failed to connect. Log:"
-            sudo cat /tmp/openvpn.log || true
-            exit 1
-          fi
-
-          echo "VPN up. Current egress IP: $(curl -fsS --max-time 5 https://api.ipify.org || echo unknown)"
-
-      - name: Install cloudflared and start backend + tunnel
-        id: tunnel
-        run: |
-          set -e
-          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-linux-386" -o /usr/local/bin/cloudflared
-          chmod +x /usr/local/bin/cloudflared
+          set -euo pipefail
+          test -f ./cloudflared-linux-386.deb
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ./cloudflared-linux-386.deb
           cloudflared --version
 
-          node backend/server.mjs > /tmp/backend.log 2>&1 &
-          BACKEND_PID=$!
-          for i in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:4000/api/ping >/dev/null 2>&1 && break
-            sleep 1
-          done
-
+      - name: Start quick tunnel
+        run: |
+          set -euo pipefail
+          LOCAL_URL="${{ inputs.local_url || 'http://127.0.0.1:8080' }}"
           : > /tmp/cf.log
-          cloudflared tunnel --url http://127.0.0.1:4000 --no-autoupdate --protocol http2 > /tmp/cf.log 2>&1 &
+          cloudflared tunnel --url "$LOCAL_URL" --no-autoupdate > /tmp/cf.log 2>&1 &
           CF_PID=$!
 
           TUNNEL_URL=""
           for i in $(seq 1 30); do
             TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1 || true)
-            [ -n "$TUNNEL_URL" ] && break
+            if [ -n "$TUNNEL_URL" ]; then
+              break
+            fi
             sleep 1
           done
-          test -n "$TUNNEL_URL" || { cat /tmp/cf.log; exit 1; }
 
-          echo "BACKEND_PID=$BACKEND_PID" >> "$GITHUB_ENV"
-          echo "CF_PID=$CF_PID" >> "$GITHUB_ENV"
-          echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
-          echo "TUNNEL_URL=$TUNNEL_URL"
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "Не удалось получить URL туннеля. Лог:"
+            cat /tmp/cf.log
+            exit 1
+          fi
 
-      - name: Build frontend
-        env:
-          NEXT_PUBLIC_BACKEND_URL: ${{ steps.tunnel.outputs.tunnel_url }}
-        run: |
-          set -e
-          test -n "$NEXT_PUBLIC_BACKEND_URL"
-          cd frontend
-          npm install
-          npm run build
-          test -d out
+          echo "Туннель запущен: $TUNNEL_URL"
+          echo "### CF Tunnel активен" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **URL:** \`$TUNNEL_URL\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Target:** \`$LOCAL_URL\`" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v4
-        with:
-          path: './frontend/out'
-
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
-
-      - name: Keep alive
-        run: |
-          cleanup() {
-            kill "${CF_PID:-}" "${BACKEND_PID:-}" 2>/dev/null || true
-            [ -f /tmp/openvpn.pid ] && sudo kill "$(cat /tmp/openvpn.pid)" 2>/dev/null || true
-            rm -f /tmp/client.ovpn /tmp/auth.txt
-          }
-          trap cleanup EXIT INT TERM
-
-          echo "=========================================="
-          echo "PAGES URL: ${{ steps.deployment.outputs.page_url }}"
-          echo "TUNNEL_URL: ${{ steps.tunnel.outputs.tunnel_url }}"
-          echo "=========================================="
-
-          {
-            echo "### Деплой активен"
-            echo "- **Фронтенд (GitHub Pages):** ${{ steps.deployment.outputs.page_url }}"
-            echo "- **Бэкенд (CF Tunnel):** \`${{ steps.tunnel.outputs.tunnel_url }}\`"
-            echo "- **Остановка:** нажмите **Cancel workflow** в GitHub Actions"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          while kill -0 "${BACKEND_PID:-0}" 2>/dev/null && kill -0 "${CF_PID:-0}" 2>/dev/null; do
-            sleep 10
-          done
-          exit 1
+          wait "$CF_PID"
