@@ -12,19 +12,15 @@ on:
     paths: ['frontend/**', 'backend/**']
   workflow_dispatch:
 jobs:
-  deploy:
+  tunnel:
     runs-on: ubuntu-latest
     timeout-minutes: 360
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      url: ${{ steps.init.outputs.url }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq curl openssh-client >/dev/null 2>&1
-      - id: tunnel
+      - id: init
         run: |
           set -euo pipefail
           node backend/server.mjs >/dev/null 2>&1 &
@@ -42,10 +38,23 @@ jobs:
             sleep 1
           done
           [ -n "$URL" ] || exit 1
-          { echo "BPID=$BPID"; echo "SPID=$SPID"; } >> "$GITHUB_ENV"
           echo "url=$URL" >> "$GITHUB_OUTPUT"
+          trap 'kill "$SPID" "$BPID" >/dev/null 2>&1 || true' EXIT INT TERM
+          while kill -0 "$BPID" >/dev/null 2>&1 && kill -0 "$SPID" >/dev/null 2>&1; do sleep 10; done
+          exit 0
+  deploy:
+    needs: tunnel
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - env:
-          NEXT_PUBLIC_BACKEND_URL: ${{ steps.tunnel.outputs.url }}
+          NEXT_PUBLIC_BACKEND_URL: ${{ needs.tunnel.outputs.url }}
         run: |
           set -euo pipefail
           test -n "$NEXT_PUBLIC_BACKEND_URL"
@@ -55,7 +64,3 @@ jobs:
           path: './frontend/out'
       - id: deployment
         uses: actions/deploy-pages@v4
-      - run: |
-          trap 'kill "${SPID:-}" "${BPID:-}" >/dev/null 2>&1 || true' EXIT INT TERM
-          while kill -0 "${BPID:-0}" >/dev/null 2>&1 && kill -0 "${SPID:-0}" >/dev/null 2>&1; do sleep 10; done
-          exit 1
