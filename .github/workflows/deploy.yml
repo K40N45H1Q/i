@@ -1,4 +1,4 @@
-name: Deploy Pages and Bore Tunnel
+name: Deploy Pages and Cloudflare Tunnel
 
 permissions:
   contents: read
@@ -6,16 +6,16 @@ permissions:
   id-token: write
 
 concurrency:
-  group: "ghpages-bore-deploy"
+  group: ghpages-cloudflare-deploy
   cancel-in-progress: true
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
     paths:
       - 'frontend/**'
       - 'backend/**'
+      - '.github/workflows/deploy.yml'
   workflow_dispatch:
 
 jobs:
@@ -27,127 +27,105 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
 
-      - name: Install bore
+      - name: Install Cloudflared
         run: |
-          set -e
-          BORE_TAG=$(curl -fsSL https://api.github.com/repos/ekzhang/bore/releases/latest | grep -oE '"tag_name":\s*"v[^"]+"' | head -n 1 | cut -d '"' -f 4)
-          test -n "$BORE_TAG"
-          curl -fsSL "https://github.com/ekzhang/bore/releases/download/${BORE_TAG}/bore-${BORE_TAG}-x86_64-unknown-linux-musl.tar.gz" -o bore.tar.gz
-          tar -xzf bore.tar.gz bore
-          sudo mv bore /usr/local/bin/bore
-          bore --version
+          set -euo pipefail
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
+          sudo install -m 0755 cloudflared /usr/local/bin/cloudflared
+          cloudflared --version
 
-      - name: Start backend and bore tunnel
+      - name: Start backend and Cloudflare Quick Tunnel
         id: tunnel
         run: |
-          set -e
+          set -euo pipefail
+
           node backend/server.mjs > backend.log 2>&1 &
           BACKEND_PID=$!
-
-          READY=0
-          for i in $(seq 1 30); do
-            if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
-              echo "Backend exited early:"
-              cat backend.log
-              exit 1
-            fi
-            if curl -fsS http://127.0.0.1:4000/api/ping > /dev/null 2>&1; then
-              echo "Backend is ready on http://127.0.0.1:4000"
-              READY=1
-              break
-            fi
-            sleep 1
-          done
-
-          if [ "$READY" -ne 1 ]; then
-            echo "Backend did not start in time:"
-            cat backend.log
-            kill "$BACKEND_PID" 2>/dev/null || true
-            exit 1
-          fi
-
-          : > bore.log
-          bore local 4000 --to bore.pub > bore.log 2>&1 &
-          TUNNEL_PID=$!
-
-          TUNNEL_URL=""
-          for i in $(seq 1 30); do
-            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-              break
-            fi
-            ADDR=$(grep -oE 'bore\.pub:[0-9]+' bore.log | head -n 1 || true)
-            if [ -n "$ADDR" ]; then
-              TUNNEL_URL="http://$ADDR"
-              break
-            fi
-            sleep 1
-          done
-
-          if [ -z "$TUNNEL_URL" ]; then
-            echo "Failed to get bore tunnel URL. Log:"
-            cat bore.log || true
-            kill "$TUNNEL_PID" "$BACKEND_PID" 2>/dev/null || true
-            exit 1
-          fi
-
           echo "BACKEND_PID=$BACKEND_PID" >> "$GITHUB_ENV"
+
+          for _ in $(seq 1 30); do
+            kill -0 "$BACKEND_PID" 2>/dev/null || { cat backend.log; exit 1; }
+            curl -fsS http://127.0.0.1:4000/api/ping >/dev/null && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:4000/api/ping >/dev/null || { cat backend.log; exit 1; }
+
+          cloudflared tunnel --url http://127.0.0.1:4000 --no-autoupdate --logfile cloudflared.log --loglevel info &
+          TUNNEL_PID=$!
           echo "TUNNEL_PID=$TUNNEL_PID" >> "$GITHUB_ENV"
+
+          for _ in $(seq 1 60); do
+            kill -0 "$TUNNEL_PID" 2>/dev/null || { cat cloudflared.log; exit 1; }
+            TUNNEL_URL=$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' cloudflared.log | head -n 1 || true)
+            if [ -n "$TUNNEL_URL" ]; then break; fi
+            sleep 2
+          done
+
+          if [ -z "${TUNNEL_URL:-}" ]; then
+            echo "Cloudflare Quick Tunnel URL was not created:"
+            cat cloudflared.log
+            exit 1
+          fi
+
+          for _ in $(seq 1 30); do
+            curl -fsS "$TUNNEL_URL/api/ping" >/dev/null && break
+            sleep 2
+          done
+          curl -fsS "$TUNNEL_URL/api/ping" >/dev/null || { echo "Tunnel URL is not reachable"; cat cloudflared.log; exit 1; }
+
           echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
-          echo "Bore Tunnel URL: $TUNNEL_URL"
+          echo "Cloudflare Tunnel: $TUNNEL_URL"
 
       - name: Build static frontend
         env:
           NEXT_PUBLIC_BACKEND_URL: ${{ steps.tunnel.outputs.tunnel_url }}
         run: |
-          set -e
-          echo "Building frontend with NEXT_PUBLIC_BACKEND_URL=$NEXT_PUBLIC_BACKEND_URL"
+          set -euo pipefail
           test -n "$NEXT_PUBLIC_BACKEND_URL"
           cd frontend
           npm install
           npm run build
-          test -d out
+          test -f out/index.html
 
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v4
+      - uses: actions/upload-pages-artifact@v4
         with:
-          path: './frontend/out'
+          path: frontend/out
 
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
 
-      - name: Keep backend and bore alive
+      - name: Keep backend and Cloudflare Tunnel alive
+        if: success()
+        env:
+          PAGES_URL: ${{ steps.deployment.outputs.page_url }}
+          TUNNEL_URL: ${{ steps.tunnel.outputs.tunnel_url }}
         run: |
-          set -e
+          set -euo pipefail
           cleanup() {
             kill "${TUNNEL_PID:-}" "${BACKEND_PID:-}" 2>/dev/null || true
           }
           trap cleanup EXIT INT TERM
 
-          echo "=========================================="
-          echo "PAGES URL: ${{ steps.deployment.outputs.page_url }}"
-          echo "BORE TUNNEL URL: ${{ steps.tunnel.outputs.tunnel_url }}"
-          echo "=========================================="
-
           {
             echo "### Деплой активен"
-            echo "- **Фронтенд (GitHub Pages):** ${{ steps.deployment.outputs.page_url }}"
-            echo "- **Бэкенд (bore):** \`${{ steps.tunnel.outputs.tunnel_url }}\`"
-            echo "- **Остановка:** нажмите **Cancel workflow** в GitHub Actions"
+            echo "- **Фронтенд:** $PAGES_URL"
+            echo "- **Cloudflare Tunnel / backend:** $TUNNEL_URL"
+            echo "- **Проверка API:** $TUNNEL_URL/api/ping"
+            echo "- **Остановка:** Cancel workflow"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          while kill -0 "${BACKEND_PID:-0}" 2>/dev/null && kill -0 "${TUNNEL_PID:-0}" 2>/dev/null; do
-            sleep 10
-          done
-
-          echo "Backend or bore tunnel stopped. Log:"
-          cat bore.log || true
+          echo "Pages: $PAGES_URL"
+          echo "Cloudflare Tunnel: $TUNNEL_URL"
+          while kill -0 "$BACKEND_PID" 2>/dev/null && kill -0 "$TUNNEL_PID" 2>/dev/null; do sleep 10; done
+          echo "Backend or Cloudflare Tunnel stopped"
+          cat backend.log cloudflared.log || true
           exit 1
