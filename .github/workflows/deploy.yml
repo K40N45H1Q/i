@@ -1,38 +1,58 @@
-name: Start CF Tunnel on Arch Linux
+name: Deploy with localhost.run
 
 on:
   workflow_dispatch:
     inputs:
-      local_url:
-        description: "Локальный адрес сервиса (например, http://127.0.0.1:8080)"
+      local_port:
+        description: "Локальный порт сервиса на runner'е (например, 8080 или 4000)"
         required: false
-        default: "http://127.0.0.1:8080"
+        default: "8080"
 
 jobs:
-  tunnel:
+  deploy:
     runs-on: ubuntu-latest
-    container:
-      image: archlinux:latest
     steps:
-      - name: Install dependencies and cloudflared on Arch Linux
-        run: |
-          set -euo pipefail
-          pacman -Syu --noconfirm --needed curl ca-certificates
-          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" -o /usr/local/bin/cloudflared
-          chmod +x /usr/local/bin/cloudflared
-          cloudflared --version
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Start quick tunnel
+      - name: Start local service (example on 8080)
         run: |
           set -euo pipefail
-          LOCAL_URL="${{ inputs.local_url || 'http://127.0.0.1:8080' }}"
-          : > /tmp/cf.log
-          cloudflared tunnel --url "$LOCAL_URL" --no-autoupdate > /tmp/cf.log 2>&1 &
-          CF_PID=$!
+          PORT="${{ inputs.local_port || '8080' }}"
+          # Замените на запуск вашего приложения на $PORT:
+          python3 -m http.server "$PORT" --bind 127.0.0.1 >/tmp/app.log 2>&1 &
+          APP_PID=$!
+          echo "APP_PID=$APP_PID" >> "$GITHUB_ENV"
+
+          for i in $(seq 1 20); do
+            if curl -fsS "http://127.0.0.1:${PORT}" >/dev/null 2>&1; then
+              echo "Локальный сервис запущен на порту ${PORT}"
+              break
+            fi
+            sleep 1
+          done
+
+      - name: Start localhost.run tunnel
+        id: tunnel
+        run: |
+          set -euo pipefail
+          PORT="${{ inputs.local_port || '8080' }}"
+          : > /tmp/lhr.log
+
+          ssh \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=3 \
+            -o ExitOnForwardFailure=yes \
+            -R "80:127.0.0.1:${PORT}" \
+            nokey@localhost.run > /tmp/lhr.log 2>&1 &
+          SSH_PID=$!
+          echo "SSH_PID=$SSH_PID" >> "$GITHUB_ENV"
 
           TUNNEL_URL=""
-          for i in $(seq 1 30); do
-            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1 || true)
+          for i in $(seq 1 40); do
+            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.(localhost\.run|lifo\.run|lhr\.life)' /tmp/lhr.log | head -n 1 || true)
             if [ -n "$TUNNEL_URL" ]; then
               break
             fi
@@ -41,17 +61,28 @@ jobs:
 
           if [ -z "$TUNNEL_URL" ]; then
             echo "Не удалось получить URL туннеля. Лог:"
-            cat /tmp/cf.log
+            cat /tmp/lhr.log
             exit 1
           fi
 
-          echo "Туннель запущен: $TUNNEL_URL"
-          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-            {
-              echo "### CF Tunnel на Arch Linux активен"
-              echo "- **URL:** \`$TUNNEL_URL\`"
-              echo "- **Target:** \`$LOCAL_URL\`"
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+          echo "Туннель поднят: $TUNNEL_URL"
+          echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
+          {
+            echo "### localhost.run активен"
+            echo "- **URL:** \`$TUNNEL_URL\`"
+            echo "- **Port:** \`${PORT}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-          wait "$CF_PID"
+      - name: Keep alive
+        run: |
+          set -euo pipefail
+          cleanup() {
+            kill "${SSH_PID:-}" "${APP_PID:-}" 2>/dev/null || true
+          }
+          trap cleanup EXIT INT TERM
+
+          echo "Активный URL: ${{ steps.tunnel.outputs.tunnel_url }}"
+          while kill -0 "${SSH_PID:-0}" 2>/dev/null; do
+            sleep 10
+          done
+          exit 1
