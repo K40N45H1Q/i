@@ -1,4 +1,4 @@
-name: Start CF Tunnel
+name: Start CF Tunnel on Ubuntu
 
 on:
   workflow_dispatch:
@@ -10,23 +10,17 @@ on:
 
 jobs:
   tunnel:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install cloudflared from local .tgz
+      - name: Download cloudflared
         run: |
           set -euo pipefail
-          test -f ./cloudflared-darwin-amd64.tgz
-          tar -xzf ./cloudflared-darwin-amd64.tgz -C /tmp
-          CF_BIN=$(find /tmp -type f -name "cloudflared" -perm +111 | head -n 1)
-          test -n "$CF_BIN"
-          chmod +x "$CF_BIN"
-          sudo mv "$CF_BIN" /usr/local/bin/cloudflared
+          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" -o cloudflared
+          chmod +x cloudflared
+          sudo mv cloudflared /usr/local/bin/cloudflared
           cloudflared --version
 
-      - name: Start quick tunnel
+      - name: Start tunnel
         run: |
           set -euo pipefail
           LOCAL_URL="${{ inputs.local_url || 'http://127.0.0.1:8080' }}"
