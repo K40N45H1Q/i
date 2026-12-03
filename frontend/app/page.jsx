@@ -8,7 +8,8 @@ import {
 const CHAT_KEY = 'nova-chats';
 const API_KEY = 'nova-gemini-key';
 const MODEL_KEY = 'nova-gemini-model';
-const DEFAULT_MODEL = 'gemini-3.8-flash';
+const DEFAULT_MODEL = 'gemini-3.5-flash';
+const ALLOWED_MODELS = new Set(['gemini-3.5-flash', 'gemini-3.5-flash-lite']);
 const BACKEND_URL = (process.env.NEXT_PUBLIC_BACKEND_URL || '').replace(/\/$/, '');
 const makeChat = () => ({ id: crypto.randomUUID(), title: 'Новый диалог', messages: [], updated: Date.now() });
 
@@ -27,6 +28,7 @@ export default function HomePage() {
   const [settings, setSettings] = useState(false);
   const [menu, setMenu] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [typing, setTyping] = useState(null);
   const [error, setError] = useState('');
   const [backendReady, setBackendReady] = useState(false);
   const bottom = useRef(null);
@@ -134,6 +136,25 @@ export default function HomePage() {
     };
   }, [settings, draftKey]);
 
+  useEffect(() => {
+    if (!typing) return;
+    const characters = Array.from(typing.text);
+    let position = 0;
+    const timer = setInterval(() => {
+      position = Math.min(position + 2, characters.length);
+      const visibleText = characters.slice(0, position).join('');
+      setChats(items => items.map(chat => chat.id === typing.chatId
+        ? { ...chat, messages: chat.messages.map(message => message.id === typing.messageId ? { ...message, text: visibleText } : message) }
+        : chat));
+      if (position >= characters.length) {
+        clearInterval(timer);
+        setTyping(null);
+        setBusy(false);
+      }
+    }, 18);
+    return () => clearInterval(timer);
+  }, [typing]);
+
   const current = chats.find(chat => chat.id === active);
   const createChat = () => {
     const chat = makeChat();
@@ -187,6 +208,7 @@ export default function HomePage() {
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 90000);
+    let typingStarted = false;
     try {
       const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
         method: 'POST',
@@ -198,14 +220,17 @@ export default function HomePage() {
       if (!response.ok) throw new Error(data.error?.message || 'Gemini API вернул ошибку ' + response.status);
       const answer = data.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('').trim();
       if (!answer) throw new Error(data.promptFeedback?.blockReason ? 'Запрос заблокирован фильтром безопасности.' : 'Gemini не вернул текстовый ответ.');
+      const messageId = crypto.randomUUID();
       setChats(items => items.map(chat => chat.id === chatId
-        ? { ...chat, updated: Date.now(), messages: [...chat.messages, { role: 'assistant', text: answer }] }
+        ? { ...chat, updated: Date.now(), messages: [...chat.messages, { id: messageId, role: 'assistant', text: '' }] }
         : chat).sort((a, b) => b.updated - a.updated));
+      setTyping({ chatId, messageId, text: answer });
+      typingStarted = true;
     } catch (err) {
       setError(err.name === 'AbortError' ? 'Сервер долго не отвечает. Попробуй отправить сообщение ещё раз.' : (err.message || 'Не удалось связаться с Gemini.'));
     } finally {
       clearTimeout(timeout);
-      setBusy(false);
+      if (!typingStarted) setBusy(false);
     }
   };
 
@@ -263,7 +288,7 @@ export default function HomePage() {
         <div className={'mb-2 flex items-center gap-2 text-[9px] font-semibold tracking-[.2em] ' + (message.role === 'user' ? 'justify-end text-fuchsia-300' : 'text-cyan-200')}><span>{message.role === 'user' ? 'YOU' : 'NOVA'}</span><i className="h-1.5 w-1.5 rounded-full bg-current" /></div>
         <div className={'whitespace-pre-wrap break-words rounded-2xl border px-4 py-3 text-sm leading-7 shadow-lg ' + (message.role === 'user' ? 'rounded-tr-sm border-fuchsia-300/20 bg-fuchsia-300/[.06]' : 'rounded-tl-sm border-cyan-300/15 bg-slate-900/80')}>{message.text}</div>
       </article>)}
-      {busy && <div className="mr-auto max-w-[85%]" aria-live="polite"><div className="mb-2 flex items-center gap-2 text-[9px] font-semibold tracking-[.2em] text-cyan-200">NOVA <i className="h-1.5 w-1.5 animate-pulse rounded-full bg-cyan-300" /></div><div className="flex items-center gap-3 rounded-2xl rounded-tl-sm border border-cyan-300/15 bg-slate-900/80 px-4 py-4 text-xs text-cyan-100/80"><span className="h-4 w-4 animate-spin rounded-full border-2 border-cyan-300/20 border-t-cyan-300" /> ОЖИДАНИЕ ОТВЕТА СЕРВЕРА…</div></div>}
+      {busy && <div className="mr-auto max-w-[85%]" aria-live="polite"><div className="mb-2 flex items-center gap-2 text-[9px] font-semibold tracking-[.2em] text-cyan-200">NOVA <i className="h-1.5 w-1.5 animate-pulse rounded-full bg-cyan-300" /></div><div className="flex items-center gap-1.5 rounded-2xl rounded-tl-sm border border-cyan-300/15 bg-slate-900/80 px-5 py-5" aria-label="NOVA печатает"><span className="h-2 w-2 animate-bounce rounded-full bg-cyan-300 [animation-delay:-.3s]" /><span className="h-2 w-2 animate-bounce rounded-full bg-cyan-300 [animation-delay:-.15s]" /><span className="h-2 w-2 animate-bounce rounded-full bg-cyan-300" /></div></div>}
       <div ref={bottom} /></div>}
     </section>
 
