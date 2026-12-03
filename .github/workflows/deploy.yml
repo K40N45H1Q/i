@@ -1,61 +1,104 @@
-name: Deploy with localhost.run
+name: Deploy with OpenVPN and localhost.run
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "ghpages-vpn-lhr-tunnel"
+  cancel-in-progress: true
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'frontend/**'
+      - 'backend/**'
   workflow_dispatch:
-    inputs:
-      local_port:
-        description: "Локальный порт сервиса на runner'е (например, 8080 или 4000)"
-        required: false
-        default: "8080"
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 360
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Start local service (example on 8080)
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Connect OpenVPN
+        env:
+          OPENVPN_CONFIG: ${{ secrets.OPENVPN_CONFIG }}
+          OPENVPN_USERNAME: ${{ secrets.OPENVPN_USERNAME }}
+          OPENVPN_PASSWORD: ${{ secrets.OPENVPN_PASSWORD }}
         run: |
           set -euo pipefail
-          PORT="${{ inputs.local_port || '8080' }}"
-          # Замените на запуск вашего приложения на $PORT:
-          python3 -m http.server "$PORT" --bind 127.0.0.1 >/tmp/app.log 2>&1 &
-          APP_PID=$!
-          echo "APP_PID=$APP_PID" >> "$GITHUB_ENV"
+          sudo apt-get update -qq && sudo apt-get install -y -qq openvpn curl iproute2 openssh-client
+          printf "%s\n" "$OPENVPN_CONFIG" > /tmp/client.ovpn
+          printf "%s\n%s\n" "$OPENVPN_USERNAME" "$OPENVPN_PASSWORD" > /tmp/auth.txt
+          chmod 600 /tmp/client.ovpn /tmp/auth.txt
+          sudo openvpn --config /tmp/client.ovpn --auth-user-pass /tmp/auth.txt --daemon --writepid /tmp/openvpn.pid --log /tmp/openvpn.log
 
-          for i in $(seq 1 20); do
-            if curl -fsS "http://127.0.0.1:${PORT}" >/dev/null 2>&1; then
-              echo "Локальный сервис запущен на порту ${PORT}"
+          OK=0
+          for i in $(seq 1 30); do
+            if ip -o link show | grep -qE 'tun|tap|utun|wg'; then
+              OK=1
+              break
+            fi
+            if curl -fsS --max-time 3 https://api.ipify.org >/dev/null 2>&1; then
+              OK=1
               break
             fi
             sleep 1
           done
 
-      - name: Start localhost.run tunnel
+          if [ "$OK" -ne 1 ]; then
+            echo "OpenVPN failed to connect. Log:"
+            sudo cat /tmp/openvpn.log || true
+            exit 1
+          fi
+
+          echo "VPN up. Current egress IP: $(curl -fsS --max-time 5 https://api.ipify.org || echo unknown)"
+
+      - name: Start backend and localhost.run tunnel
         id: tunnel
         run: |
           set -euo pipefail
-          PORT="${{ inputs.local_port || '8080' }}"
-          : > /tmp/lhr.log
 
+          node backend/server.mjs > /tmp/backend.log 2>&1 &
+          BACKEND_PID=$!
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:4000/api/ping >/dev/null 2>&1 && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:4000/api/ping >/dev/null 2>&1 || { cat /tmp/backend.log; exit 1; }
+
+          : > /tmp/lhr.log
           ssh \
             -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null \
             -o ServerAliveInterval=30 \
             -o ServerAliveCountMax=3 \
             -o ExitOnForwardFailure=yes \
-            -R "80:127.0.0.1:${PORT}" \
+            -R "80:127.0.0.1:4000" \
             nokey@localhost.run > /tmp/lhr.log 2>&1 &
           SSH_PID=$!
-          echo "SSH_PID=$SSH_PID" >> "$GITHUB_ENV"
 
           TUNNEL_URL=""
           for i in $(seq 1 40); do
-            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.(localhost\.run|lifo\.run|lhr\.life)' /tmp/lhr.log | head -n 1 || true)
-            if [ -n "$TUNNEL_URL" ]; then
-              break
-            fi
+            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.(lhr\.life|lifo\.run|localhost\.run)' /tmp/lhr.log \
+              | grep -vE '^https://(admin|www)\.localhost\.run$' \
+              | head -n 1 || true)
+            [ -n "$TUNNEL_URL" ] && break
             sleep 1
           done
 
@@ -65,24 +108,55 @@ jobs:
             exit 1
           fi
 
-          echo "Туннель поднят: $TUNNEL_URL"
+          echo "BACKEND_PID=$BACKEND_PID" >> "$GITHUB_ENV"
+          echo "SSH_PID=$SSH_PID" >> "$GITHUB_ENV"
           echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
-          {
-            echo "### localhost.run активен"
-            echo "- **URL:** \`$TUNNEL_URL\`"
-            echo "- **Port:** \`${PORT}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "TUNNEL_URL=$TUNNEL_URL"
+
+      - name: Build frontend
+        env:
+          NEXT_PUBLIC_BACKEND_URL: ${{ steps.tunnel.outputs.tunnel_url }}
+        run: |
+          set -euo pipefail
+          test -n "$NEXT_PUBLIC_BACKEND_URL"
+          cd frontend
+          npm install
+          npm run build
+          test -d out
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: './frontend/out'
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
 
       - name: Keep alive
         run: |
-          set -euo pipefail
           cleanup() {
-            kill "${SSH_PID:-}" "${APP_PID:-}" 2>/dev/null || true
+            kill "${SSH_PID:-}" "${BACKEND_PID:-}" 2>/dev/null || true
+            [ -f /tmp/openvpn.pid ] && sudo kill "$(cat /tmp/openvpn.pid)" 2>/dev/null || true
+            rm -f /tmp/client.ovpn /tmp/auth.txt
           }
           trap cleanup EXIT INT TERM
 
-          echo "Активный URL: ${{ steps.tunnel.outputs.tunnel_url }}"
-          while kill -0 "${SSH_PID:-0}" 2>/dev/null; do
+          echo "=========================================="
+          echo "PAGES URL: ${{ steps.deployment.outputs.page_url }}"
+          echo "TUNNEL_URL: ${{ steps.tunnel.outputs.tunnel_url }}"
+          echo "=========================================="
+
+          {
+            echo "### Деплой активен"
+            echo "- **Фронтенд (GitHub Pages):** ${{ steps.deployment.outputs.page_url }}"
+            echo "- **Бэкенд (localhost.run):** \`${{ steps.tunnel.outputs.tunnel_url }}\`"
+            echo "- **Остановка:** нажмите **Cancel workflow** в GitHub Actions"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          while kill -0 "${BACKEND_PID:-0}" 2>/dev/null && kill -0 "${SSH_PID:-0}" 2>/dev/null; do
             sleep 10
           done
+          exit 1
+
           exit 1
