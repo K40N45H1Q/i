@@ -1,49 +1,12 @@
 'use client';
-import { useState } from 'react';
-
-const DEFAULT_BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_URL || '';
-
-export default function HomePage() {
-  const [backendUrl, setBackendUrl] = useState(DEFAULT_BACKEND_URL);
-  const [result, setResult] = useState(null);
-  const [error, setError] = useState('');
-
-  const pingBackend = async () => {
-    setError('');
-    setResult(null);
-    const cleanUrl = backendUrl.trim().replace(/\/+$/, '');
-    if (!cleanUrl) {
-      setError('URL бэкенда не задан (NEXT_PUBLIC_BACKEND_URL пуст)');
-      return;
-    }
-    try {
-      const res = await fetch(`${cleanUrl}/api/ping`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ from: 'github-pages', time: new Date().toISOString() }),
-      });
-      const data = await res.json();
-      setResult(JSON.stringify(data, null, 2));
-    } catch (e) {
-      setError(`Ошибка запроса: ${e.message}`);
-    }
-  };
-
-  return (
-    <main>
-      <h1>Фронт на GitHub Pages + временный бэкенд через туннель</h1>
-      <p>
-        Актуальный бэкенд подставлен автоматически: <code>{backendUrl || 'не задан'}</code>
-      </p>
-      <button onClick={pingBackend} style={{ padding: '10px 16px', cursor: 'pointer' }}>
-        Отправить запрос на бэкенд
-      </button>
-      {error && <p style={{ color: 'crimson', marginTop: '1rem' }}>{error}</p>}
-      {result && (
-        <pre style={{ background: '#f4f4f4', padding: '1rem', marginTop: '1rem' }}>
-          {result}
-        </pre>
-      )}
-    </main>
-  );
+import { useEffect, useMemo, useState } from 'react';
+import StaggeredMenu from '../components/StaggeredMenu';
+const fresh=()=>({id:crypto.randomUUID(),title:'Новый чат',messages:[],updated:Date.now()});
+export default function HomePage(){
+ const [chats,setChats]=useState([]),[active,setActive]=useState(''),[input,setInput]=useState('');
+ useEffect(()=>{const saved=JSON.parse(localStorage.getItem('nova-chats')||'[]'),list=saved.length?saved:[fresh()];setChats(list);setActive(list[0].id);const sync=()=>{const id=location.hash.slice(1);if(id==='new-chat'){const c=fresh();setChats(v=>[c,...v]);setActive(c.id);history.replaceState(null,'','#'+c.id)}else if(list.some(c=>c.id===id))setActive(id)};addEventListener('hashchange',sync);return()=>removeEventListener('hashchange',sync)},[]);
+ useEffect(()=>{if(chats.length)localStorage.setItem('nova-chats',JSON.stringify(chats))},[chats]);
+ const current=chats.find(c=>c.id===active),items=useMemo(()=>[{label:'НОВЫЙ ЧАТ',link:'#new-chat'},...chats.slice(0,8).map(c=>({label:c.title.slice(0,22),link:'#'+c.id}))],[chats]);
+ const send=e=>{e.preventDefault();const text=input.trim();if(!text||!current)return;setChats(v=>v.map(c=>c.id===active?{...c,title:c.messages.length?c.title:text.slice(0,28),updated:Date.now(),messages:[...c.messages,{role:'user',text}]}:c));setInput('')};
+ return <main className="chat-shell"><StaggeredMenu isFixed position="left" items={items} colors={['#171923','#292d3e']} displaySocials={false} displayItemNumbering={false} menuButtonColor="#f4f4f5" openMenuButtonColor="#f4f4f5" changeMenuColorOnOpen={false} accentColor="#a78bfa"/><header className="chat-top"><span className="model-pill"><i/> NOVA <small>LLM CHAT</small></span><span className="top-status">Локальная история</span></header><section className="conversation">{!current?.messages.length?<div className="welcome"><div className="welcome-mark">✳</div><h1>С чего начнём?</h1><p>Задай вопрос — диалог появится здесь.</p></div>:<div className="messages">{current.messages.map((m,i)=><article className={'message '+m.role} key={i}><span className="avatar">{m.role==='user'?'Я':'✳'}</span><p>{m.text}</p></article>)}</div>}</section><form className="composer" onSubmit={send}><textarea value={input} onChange={e=>setInput(e.target.value)} placeholder="Напиши сообщение..." rows={1} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();e.currentTarget.form.requestSubmit()}}}/><button disabled={!input.trim()} aria-label="Отправить">↑</button><small>Enter — отправить · Shift + Enter — новая строка</small></form><footer className="chat-foot">Интерфейс чата · подключение LLM пока не настроено</footer></main>
 }
