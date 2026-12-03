@@ -9,7 +9,6 @@ const CHAT_KEY = 'nova-chats';
 const API_KEY = 'nova-gemini-key';
 const MODEL_KEY = 'nova-gemini-model';
 const DEFAULT_MODEL = 'gemini-3.5-flash';
-const ALLOWED_MODELS = new Set(['gemini-3.5-flash', 'gemini-3.5-flash-lite']);
 const BACKEND_URL = (process.env.NEXT_PUBLIC_BACKEND_URL || '').replace(/\/$/, '');
 const makeChat = () => ({ id: crypto.randomUUID(), title: 'Новый диалог', messages: [], updated: Date.now() });
 
@@ -23,6 +22,7 @@ export default function HomePage() {
   const [draftModel, setDraftModel] = useState(DEFAULT_MODEL);
   const [models, setModels] = useState([]);
   const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsProgress, setModelsProgress] = useState({ done: 0, total: 0 });
   const [modelsError, setModelsError] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [settings, setSettings] = useState(false);
@@ -57,7 +57,7 @@ export default function HomePage() {
           setActive(list[0].id);
           setApiKey(localStorage.getItem(API_KEY) || '');
           const savedModel = localStorage.getItem(MODEL_KEY) || DEFAULT_MODEL;
-          setModel(ALLOWED_MODELS.has(savedModel) ? savedModel : DEFAULT_MODEL);
+          setModel(savedModel);
           setBackendReady(true);
           return;
         } catch {
@@ -85,16 +85,19 @@ export default function HomePage() {
       setModels([]);
       setModelsError('');
       setModelsLoading(false);
+      setModelsProgress({ done: 0, total: 0 });
       return;
     }
 
     const controller = new AbortController();
     const timer = setTimeout(async () => {
       setModelsLoading(true);
+      setModels([]);
       setModelsError('');
+      setModelsProgress({ done: 0, total: 0 });
       try {
         let pageToken = '';
-        const available = [];
+        const candidates = [];
         do {
           const query = new URLSearchParams({ pageSize: '1000' });
           if (pageToken) query.set('pageToken', pageToken);
@@ -107,24 +110,61 @@ export default function HomePage() {
           if (!response.ok) throw new Error(data.error?.message || 'Не удалось получить список моделей (' + response.status + ').');
           for (const item of data.models || []) {
             if (item.supportedGenerationMethods?.includes('generateContent') && item.name) {
-              const id = item.name.replace(/^models\//, '');
-              if (ALLOWED_MODELS.has(id)) {
-                available.push({ id, label: item.displayName || id });
-              }
+              const id = item.name.replace(/^models\\//, '');
+              if (id.startsWith('gemini-')) candidates.push({ id, label: item.displayName || id });
             }
           }
           pageToken = data.nextPageToken || '';
         } while (pageToken && !controller.signal.aborted);
 
+        if (controller.signal.aborted) return;
+        setModelsProgress({ done: 0, total: candidates.length });
+        if (!candidates.length) {
+          setModelsError('Gemini API не вернул модели с поддержкой generateContent.');
+          return;
+        }
+
+        const working = [];
+        for (const candidate of candidates) {
+          if (controller.signal.aborted) return;
+          const testController = new AbortController();
+          const abortTest = setTimeout(() => testController.abort(), 15000);
+          const abortParent = () => testController.abort();
+          controller.signal.addEventListener('abort', abortParent, { once: true });
+          try {
+            const started = performance.now();
+            const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(candidate.id) + ':generateContent', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+              body: JSON.stringify({
+                contents: [{ role: 'user', parts: [{ text: 'Reply with exactly: OK' }] }],
+                generationConfig: { maxOutputTokens: 8, temperature: 0 }
+              }),
+              signal: testController.signal,
+              cache: 'no-store'
+            });
+            const data = await response.json();
+            const answer = data.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('').trim();
+            if (response.ok && answer) working.push({ ...candidate, latency: Math.round(performance.now() - started) });
+          } catch {
+            if (controller.signal.aborted) return;
+          } finally {
+            clearTimeout(abortTest);
+            controller.signal.removeEventListener('abort', abortParent);
+          }
+          setModelsProgress(progress => ({ ...progress, done: progress.done + 1 }));
+        }
+
         if (!controller.signal.aborted) {
-          available.sort((a, b) => a.label.localeCompare(b.label));
-          setModels(available);
-          if (!available.length) setModelsError('API не вернул модели с поддержкой generateContent.');
+          working.sort((a, b) => a.label.localeCompare(b.label));
+          setModels(working);
+          if (working.length) setDraftModel(current => working.some(item => item.id === current) ? current : working[0].id);
+          else setModelsError('Ни одна модель не прошла тестовый запрос. Проверь доступ и квоты API-ключа.');
         }
       } catch (err) {
         if (!controller.signal.aborted) {
           setModels([]);
-          setModelsError(err.message || 'Ошибка загрузки моделей.');
+          setModelsError(err.message || 'Ошибка проверки моделей Gemini.');
         }
       } finally {
         if (!controller.signal.aborted) setModelsLoading(false);
@@ -179,7 +219,7 @@ export default function HomePage() {
   };
   const saveSettings = () => {
     const key = draftKey.trim();
-    const name = ALLOWED_MODELS.has(draftModel.trim()) ? draftModel.trim() : DEFAULT_MODEL;
+    const name = models.some(item => item.id === draftModel) ? draftModel : (models[0]?.id || DEFAULT_MODEL);
     setApiKey(key);
     setModel(name);
     localStorage.setItem(API_KEY, key);
@@ -311,12 +351,11 @@ export default function HomePage() {
         <label className="mb-2 mt-5 block text-[9px] font-semibold tracking-widest text-slate-400" htmlFor="gemini-model">МОДЕЛЬ GEMINI</label>
         <div className="relative">
           <select className="w-full appearance-none rounded-xl border border-slate-700 bg-slate-950/70 px-3 py-3 pr-10 text-base text-slate-100 outline-none transition focus:border-cyan-300/60 disabled:cursor-wait disabled:opacity-60" id="gemini-model" value={draftModel} onChange={event => setDraftModel(event.target.value)} disabled={modelsLoading || !models.length}>
-            {ALLOWED_MODELS.has(draftModel) && !models.some(item => item.id === draftModel) && <option value={draftModel}>{draftModel}</option>}
-            {models.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+            {models.map(item => <option key={item.id} value={item.id}>{item.label} · {item.latency} мс</option>)}
           </select>
           <ArrowUpRight size={15} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 rotate-45 text-cyan-200" />
         </div>
-        <p className="mt-2 min-h-5 text-[10px] leading-5 text-slate-500" aria-live="polite">{modelsLoading ? 'Загрузка списка моделей из Google Gemini API...' : modelsError || (models.length ? 'Список получен из API. Показаны модели с поддержкой generateContent.' : 'Введи API-ключ, чтобы загрузить доступные модели.')}</p>
+        <p className="mt-2 min-h-5 text-[10px] leading-5 text-slate-500" aria-live="polite">{modelsLoading ? 'Проверка моделей реальными запросами: ' + modelsProgress.done + ' / ' + modelsProgress.total : modelsError || (models.length ? 'Показаны только модели, успешно ответившие на тестовый запрос. Время ответа указано в списке.' : 'Введи API-ключ, чтобы найти и протестировать доступные модели.')}</p>
         <p className="mt-3 text-[11px] leading-6 text-slate-500">Ключ хранится в localStorage этого браузера и отправляется напрямую в Google Gemini API.</p>
         <div className="mt-6 flex items-center justify-between gap-3"><button className="rounded-lg border border-rose-400/30 px-3 py-3 text-[9px] font-semibold tracking-wider text-rose-300 transition hover:bg-rose-400/10" onClick={() => { setDraftKey(''); setApiKey(''); localStorage.removeItem(API_KEY); }} type="button">УДАЛИТЬ КЛЮЧ</button><button className="inline-flex items-center gap-2 rounded-lg border border-cyan-300/50 bg-cyan-300/10 px-4 py-3 text-[9px] font-semibold tracking-wider text-cyan-200 transition hover:bg-cyan-300/20" onClick={saveSettings} type="button">СОХРАНИТЬ НАСТРОЙКИ <ArrowUpRight size={14} /></button></div>
       </section>
