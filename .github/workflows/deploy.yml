@@ -35,7 +35,14 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Start backend and open tunnel
+      - name: Install cloudflared
+        run: |
+          set -e
+          curl -fsSL --output cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i cloudflared.deb
+          cloudflared --version
+
+      - name: Start backend and cloudflared tunnel
         id: tunnel
         run: |
           set -e
@@ -60,10 +67,12 @@ jobs:
           if [ "$READY" -ne 1 ]; then
             echo "Backend did not start in time:"
             cat backend.log
+            kill "$BACKEND_PID" 2>/dev/null || true
             exit 1
           fi
 
-          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -R 80:127.0.0.1:4000 nokey@localhost.run > tunnel.log 2>&1 &
+          : > cloudflared.log
+          cloudflared tunnel --url http://127.0.0.1:4000 --no-autoupdate > cloudflared.log 2>&1 &
           TUNNEL_PID=$!
 
           TUNNEL_URL=""
@@ -71,7 +80,7 @@ jobs:
             if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
               break
             fi
-            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.(lhr\.life|localhost\.run)' tunnel.log | head -n 1 || true)
+            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' cloudflared.log | head -n 1 || true)
             if [ -n "$TUNNEL_URL" ]; then
               break
             fi
@@ -79,8 +88,8 @@ jobs:
           done
 
           if [ -z "$TUNNEL_URL" ]; then
-            echo "Failed to get tunnel URL. Tunnel log:"
-            cat tunnel.log || true
+            echo "Failed to get cloudflared URL. Log:"
+            cat cloudflared.log || true
             kill "$TUNNEL_PID" "$BACKEND_PID" 2>/dev/null || true
             exit 1
           fi
@@ -88,7 +97,7 @@ jobs:
           echo "BACKEND_PID=$BACKEND_PID" >> "$GITHUB_ENV"
           echo "TUNNEL_PID=$TUNNEL_PID" >> "$GITHUB_ENV"
           echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
-          echo "Tunnel URL: $TUNNEL_URL"
+          echo "Cloudflared URL: $TUNNEL_URL"
 
       - name: Build static frontend
         env:
@@ -111,7 +120,7 @@ jobs:
         id: deployment
         uses: actions/deploy-pages@v4
 
-      - name: Keep backend and tunnel alive
+      - name: Keep backend and cloudflared alive
         run: |
           set -e
           cleanup() {
@@ -121,13 +130,13 @@ jobs:
 
           echo "=========================================="
           echo "PAGES URL: ${{ steps.deployment.outputs.page_url }}"
-          echo "BACKEND TUNNEL URL: ${{ steps.tunnel.outputs.tunnel_url }}"
+          echo "CLOUDFLARED URL: ${{ steps.tunnel.outputs.tunnel_url }}"
           echo "=========================================="
 
           {
             echo "### Деплой активен"
             echo "- **Фронтенд (GitHub Pages):** ${{ steps.deployment.outputs.page_url }}"
-            echo "- **Временный бэкенд (через туннель):** \`${{ steps.tunnel.outputs.tunnel_url }}\`"
+            echo "- **Бэкенд (Cloudflare Tunnel):** \`${{ steps.tunnel.outputs.tunnel_url }}\`"
             echo "- **Остановка:** нажмите **Cancel workflow** в GitHub Actions"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -135,5 +144,6 @@ jobs:
             sleep 10
           done
 
-          echo "Backend or tunnel process stopped."
+          echo "Backend or cloudflared stopped. Log:"
+          cat cloudflared.log || true
           exit 1
