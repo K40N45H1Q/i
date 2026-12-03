@@ -1,46 +1,3 @@
-name: Deploy Pages and Tunnel
-
-permissions:
-  contents: read
-  pages: write
-  id-token: write
-
-concurrency:
-  group: "ghpages-tunnel-deploy"
-  cancel-in-progress: true
-
-on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'frontend/**'
-      - 'backend/**'
-  workflow_dispatch:
-
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-
-      - name: Install cloudflared
-        run: |
-          set -e
-          curl -fsSL --output cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
-          sudo dpkg -i cloudflared.deb
-
       - name: Start backend, open tunnel, and export URL
         id: tunnel
         run: |
@@ -48,74 +5,57 @@ jobs:
           node backend/server.mjs > backend.log 2>&1 &
           BACKEND_PID=$!
 
-          for i in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:4000/api/ping > /dev/null; then
+          READY=0
+          for i in $(seq 1 30); do
+            if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
+              echo "Backend process exited early. Backend log:"
+              cat backend.log
+              exit 1
+            fi
+            if curl -fsS http://127.0.0.1:4000/api/ping > /dev/null 2>&1; then
               echo "Backend is ready on port 4000"
+              READY=1
               break
             fi
             sleep 1
           done
 
-          cloudflared tunnel --url http://127.0.0.1:4000 > cloudflared.log 2>&1 &
-          TUNNEL_PID=$!
+          if [ "$READY" -ne 1 ]; then
+            echo "Backend did not become ready in time. Backend log:"
+            cat backend.log
+            exit 1
+          fi
 
           TUNNEL_URL=""
-          for i in $(seq 1 30); do
-            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' cloudflared.log | head -n 1 || true)
-            if [ -n "$TUNNEL_URL" ]; then
-              break
-            fi
-            sleep 1
+          for attempt in 1 2 3 4 5; do
+            echo "Tunnel attempt $attempt/5..."
+            : > cloudflared.log
+            cloudflared tunnel --url http://127.0.0.1:4000 > cloudflared.log 2>&1 &
+            TUNNEL_PID=$!
+
+            for i in $(seq 1 20); do
+              if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+                break
+              fi
+              TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' cloudflared.log | head -n 1 || true)
+              if [ -n "$TUNNEL_URL" ]; then
+                break 2
+              fi
+              sleep 1
+            done
+
+            echo "Attempt $attempt failed. Cloudflared log:"
+            cat cloudflared.log
+            kill "$TUNNEL_PID" 2>/dev/null || true
+            sleep 5
           done
 
           if [ -z "$TUNNEL_URL" ]; then
-            echo "Failed to get tunnel URL. Cloudflared log:"
-            cat cloudflared.log
+            echo "Failed to provision trycloudflare tunnel after retries (likely Cloudflare 503)."
             exit 1
           fi
 
           echo "BACKEND_PID=$BACKEND_PID" >> "$GITHUB_ENV"
           echo "TUNNEL_PID=$TUNNEL_PID" >> "$GITHUB_ENV"
+          echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_ENV"
           echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
-
-      - name: Build static frontend with tunnel URL
-        env:
-          NEXT_PUBLIC_BACKEND_URL: ${{ steps.tunnel.outputs.tunnel_url }}
-        run: |
-          set -e
-          cd frontend
-          npm install
-          npm run build
-          test -d out
-
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v4
-        with:
-          path: './frontend/out'
-
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
-
-      - name: Keep backend and tunnel running until cancelled
-        run: |
-          set -e
-
-          echo "=========================================="
-          echo "PAGES URL: ${{ steps.deployment.outputs.page_url }}"
-          echo "BACKEND TUNNEL URL: ${{ steps.tunnel.outputs.tunnel_url }}"
-          echo "=========================================="
-
-          {
-            echo "### Деплой активен"
-            echo "- **Фронтенд (GitHub Pages):** ${{ steps.deployment.outputs.page_url }}"
-            echo "- **Временный бэкенд (через туннель):** \`${{ steps.tunnel.outputs.tunnel_url }}\`"
-            echo "- **Остановка:** нажмите **Cancel workflow** в GitHub Actions"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          cleanup() {
-            kill "${TUNNEL_PID:-}" "${BACKEND_PID:-}" 2>/dev/null || true
-          }
-          trap cleanup EXIT INT TERM
-
-          tail -f /dev/null
