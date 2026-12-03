@@ -1,23 +1,16 @@
-name: Deploy with localhost.run
-
+name: Deploy
 permissions:
   contents: read
   pages: write
   id-token: write
-
 concurrency:
   group: "ghpages-lhr-tunnel"
   cancel-in-progress: true
-
 on:
   push:
-    branches:
-      - main
-    paths:
-      - 'frontend/**'
-      - 'backend/**'
+    branches: [main]
+    paths: ['frontend/**', 'backend/**']
   workflow_dispatch:
-
 jobs:
   deploy:
     runs-on: ubuntu-latest
@@ -25,130 +18,44 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: "20"
-
-      - name: Install dependencies
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq curl openssh-client >/dev/null 2>&1
+      - id: tunnel
         run: |
           set -euo pipefail
-          sudo apt-get update -qq && sudo apt-get install -y -qq curl openssh-client
-
-      - name: Start backend and localhost.run tunnel
-        id: tunnel
-        run: |
-          set -euo pipefail
-
-          echo "=== STARTING BACKEND ==="
-          node backend/server.mjs > /tmp/backend.log 2>&1 &
-          BACKEND_PID=$!
-
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:4000/api/ping >/dev/null 2>&1; then
-              echo "Backend is up on 127.0.0.1:4000"
-              break
-            fi
-            sleep 1
-          done
-
-          if ! curl -fsS http://127.0.0.1:4000/api/ping >/dev/null 2>&1; then
-            echo "=== BACKEND LOG ==="
-            cat /tmp/backend.log || true
-            exit 1
-          fi
-
-          echo "=== STARTING LOCALHOST.RUN SSH TUNNEL ==="
+          node backend/server.mjs >/dev/null 2>&1 &
+          BPID=$!
+          for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:4000/api/ping >/dev/null 2>&1 && break; sleep 1; done
+          curl -fsS http://127.0.0.1:4000/api/ping >/dev/null 2>&1 || exit 1
           : > /tmp/lhr.log
-          ssh \
-            -o StrictHostKeyChecking=no \
-            -o UserKnownHostsFile=/dev/null \
-            -o ServerAliveInterval=30 \
-            -o ServerAliveCountMax=3 \
-            -o ExitOnForwardFailure=yes \
-            -R "80:127.0.0.1:4000" \
-            nokey@localhost.run > /tmp/lhr.log 2>&1 &
-          SSH_PID=$!
-
-          TUNNEL_URL=""
-          for i in $(seq 1 40); do
-            if ! kill -0 "$SSH_PID" 2>/dev/null; then
-              echo "=== SSH EXITED EARLY ==="
-              cat /tmp/lhr.log || true
-              exit 1
-            fi
-            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.(lhr\.life|lifo\.run|localhost\.run)' /tmp/lhr.log \
-              | grep -vE '^https://(admin|www)\.localhost\.run$' \
-              | head -n 1 || true)
-            if [ -n "$TUNNEL_URL" ]; then
-              break
-            fi
+          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -R 80:127.0.0.1:4000 nokey@localhost.run >/tmp/lhr.log 2>&1 &
+          SPID=$!
+          URL=""
+          for _ in $(seq 1 40); do
+            kill -0 "$SPID" >/dev/null 2>&1 || exit 1
+            URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.(lhr\.life|lifo\.run|localhost\.run)' /tmp/lhr.log | grep -vE '^https://(admin|www)\.localhost\.run$' | head -n 1 || true)
+            [ -n "$URL" ] && break
             sleep 1
           done
-
-          echo "=== FULL SSH / LOCALHOST.RUN OUTPUT SO FAR ==="
-          cat /tmp/lhr.log || true
-
-          if [ -z "$TUNNEL_URL" ]; then
-            echo "ERROR: Could not parse tunnel URL from localhost.run output."
-            kill "$SSH_PID" "$BACKEND_PID" 2>/dev/null || true
-            exit 1
-          fi
-
-          echo "BACKEND_PID=$BACKEND_PID" >> "$GITHUB_ENV"
-          echo "SSH_PID=$SSH_PID" >> "$GITHUB_ENV"
-          echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
-          echo "PARSED_TUNNEL_URL=$TUNNEL_URL"
-
-      - name: Build frontend
-        env:
-          NEXT_PUBLIC_BACKEND_URL: ${{ steps.tunnel.outputs.tunnel_url }}
+          [ -n "$URL" ] || exit 1
+          { echo "BPID=$BPID"; echo "SPID=$SPID"; } >> "$GITHUB_ENV"
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+      - env:
+          NEXT_PUBLIC_BACKEND_URL: ${{ steps.tunnel.outputs.url }}
         run: |
           set -euo pipefail
           test -n "$NEXT_PUBLIC_BACKEND_URL"
-          cd frontend
-          npm install
-          npm run build
-          test -d out
-
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v4
+          cd frontend && npm install --silent >/dev/null 2>&1 && npm run build >/dev/null 2>&1 && test -d out
+      - uses: actions/upload-pages-artifact@v4
         with:
           path: './frontend/out'
-
-      - name: Deploy to GitHub Pages
-        id: deployment
+      - id: deployment
         uses: actions/deploy-pages@v4
-
-      - name: Keep alive and stream tunnel output
-        run: |
-          cleanup() {
-            kill "${TAIL_PID:-}" "${SSH_PID:-}" "${BACKEND_PID:-}" 2>/dev/null || true
-          }
-          trap cleanup EXIT INT TERM
-
-          echo "=========================================="
-          echo "PAGES URL: ${{ steps.deployment.outputs.page_url }}"
-          echo "TUNNEL_URL: ${{ steps.tunnel.outputs.tunnel_url }}"
-          echo "=========================================="
-
-          {
-            echo "### Деплой активен"
-            echo "- **Фронтенд (GitHub Pages):** ${{ steps.deployment.outputs.page_url }}"
-            echo "- **Бэкенд (localhost.run):** \`${{ steps.tunnel.outputs.tunnel_url }}\`"
-            echo "- **Остановка:** нажмите **Cancel workflow** в GitHub Actions"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          tail -n +1 -f /tmp/lhr.log &
-          TAIL_PID=$!
-
-          while kill -0 "${BACKEND_PID:-0}" 2>/dev/null && kill -0 "${SSH_PID:-0}" 2>/dev/null; do
-            sleep 10
-          done
-
+      - run: |
+          trap 'kill "${SPID:-}" "${BPID:-}" >/dev/null 2>&1 || true' EXIT INT TERM
+          while kill -0 "${BPID:-0}" >/dev/null 2>&1 && kill -0 "${SPID:-0}" >/dev/null 2>&1; do sleep 10; done
           exit 1
