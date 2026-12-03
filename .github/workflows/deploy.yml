@@ -40,13 +40,51 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq && sudo apt-get install -y -qq curl openssh-client
 
+      - name: Install and start local Qwen3 model
+        run: |
+          set -euo pipefail
+
+          echo "=== INSTALLING OLLAMA ==="
+          curl -fsSL https://ollama.com/install.sh | sh
+
+          echo "=== STARTING OLLAMA ==="
+          if ! curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+            OLLAMA_HOST=127.0.0.1:11434 ollama serve > /tmp/ollama.log 2>&1 &
+          fi
+
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+
+          if ! curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+            cat /tmp/ollama.log || true
+            echo "ERROR: Ollama did not start."
+            exit 1
+          fi
+
+          echo "=== DOWNLOADING QWEN3 1.7B ==="
+          ollama pull qwen3:1.7b
+
+          echo "=== WARMING UP LOCAL MODEL ==="
+          curl --fail --silent --show-error --max-time 300 \
+            http://127.0.0.1:11434/api/chat \
+            -H "Content-Type: application/json" \
+            -d '{"model":"qwen3:1.7b","messages":[{"role":"user","content":"Ответь одним словом: готово"}],"stream":false,"options":{"num_predict":8},"keep_alive":"30m"}' \
+            > /tmp/model-warmup.json
+          cat /tmp/model-warmup.json
+          echo
+          ollama ps
+
       - name: Start backend and localhost.run tunnel
         id: tunnel
         run: |
           set -euo pipefail
 
           echo "=== STARTING BACKEND ==="
-          node backend/server.mjs > /tmp/backend.log 2>&1 &
+          OLLAMA_URL=http://127.0.0.1:11434 OLLAMA_MODEL=qwen3:1.7b node backend/server.mjs > /tmp/backend.log 2>&1 &
           BACKEND_PID=$!
 
           for i in $(seq 1 30); do
