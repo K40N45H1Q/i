@@ -69,6 +69,7 @@ const server = http.createServer(async (req, res) => {
         body: JSON.stringify({
           model,
           stream: false,
+          think: false,
           messages: messages.map(message => ({ role: message.role, content: message.text })),
           options: { num_ctx: 4096, num_predict: 1024, temperature: 0.7 },
           keep_alive: "30m"
