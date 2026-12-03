@@ -1,4 +1,4 @@
-name: Deploy Pages and Cloudflare Tunnel
+name: Deploy with OpenVPN and CF Tunnel
 
 permissions:
   contents: read
@@ -6,16 +6,16 @@ permissions:
   id-token: write
 
 concurrency:
-  group: ghpages-cloudflare-deploy
+  group: "ghpages-vpn-cf-tunnel"
   cancel-in-progress: true
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
     paths:
       - 'frontend/**'
       - 'backend/**'
-      - '.github/workflows/deploy.yml'
   workflow_dispatch:
 
 jobs:
@@ -27,109 +27,97 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: "20"
 
-      - name: Install Cloudflared
+      - name: Connect OpenVPN
+        env:
+          OPENVPN_CONFIG: ${{ secrets.OPENVPN_CONFIG }}
+          OPENVPN_USERNAME: ${{ secrets.OPENVPN_USERNAME }}
+          OPENVPN_PASSWORD: ${{ secrets.OPENVPN_PASSWORD }}
         run: |
-          set -euo pipefail
-          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
-          sudo install -m 0755 cloudflared /usr/local/bin/cloudflared
-          cloudflared --version
-
-      - name: Start backend and Cloudflare Quick Tunnel
-        id: tunnel
-        run: |
-          set -euo pipefail
-
-          node backend/server.mjs > backend.log 2>&1 &
-          BACKEND_PID=$!
-          echo "BACKEND_PID=$BACKEND_PID" >> "$GITHUB_ENV"
-
-          for _ in $(seq 1 30); do
-            kill -0 "$BACKEND_PID" 2>/dev/null || { cat backend.log; exit 1; }
-            curl -fsS http://127.0.0.1:4000/api/ping >/dev/null && break
+          set -e
+          sudo apt-get update -qq && sudo apt-get install -y -qq openvpn curl
+          printf "%s\n" "$OPENVPN_CONFIG" > /tmp/client.ovpn
+          printf "%s\n%s\n" "$OPENVPN_USERNAME" "$OPENVPN_PASSWORD" > /tmp/auth.txt
+          chmod 600 /tmp/client.ovpn /tmp/auth.txt
+          sudo openvpn --config /tmp/client.ovpn --auth-user-pass /tmp/auth.txt --daemon --writepid /tmp/openvpn.pid --log /tmp/openvpn.log
+          for i in $(seq 1 30); do
+            if ip link show tun0 >/dev/null 2>&1 || curl -fsS --max-time 3 https://api.ipify.org >/dev/null 2>&1; then
+              echo "VPN up"
+              break
+            fi
             sleep 1
           done
-          curl -fsS http://127.0.0.1:4000/api/ping >/dev/null || { cat backend.log; exit 1; }
+          ip link show tun0 >/dev/null 2>&1 || { cat /tmp/openvpn.log; exit 1; }
 
-          cloudflared tunnel --url http://127.0.0.1:4000 --no-autoupdate --loglevel info > cloudflared.log 2>&1 &
-          TUNNEL_PID=$!
-          echo "TUNNEL_PID=$TUNNEL_PID" >> "$GITHUB_ENV"
+      - name: Install cloudflared and start backend + tunnel
+        id: tunnel
+        run: |
+          set -e
+          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" -o /usr/local/bin/cloudflared
+          chmod +x /usr/local/bin/cloudflared
+
+          node backend/server.mjs > /tmp/backend.log 2>&1 &
+          BACKEND_PID=$!
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:4000/api/ping >/dev/null 2>&1 && break
+            sleep 1
+          done
+
+          : > /tmp/cf.log
+          cloudflared tunnel --url http://127.0.0.1:4000 --no-autoupdate --protocol http2 > /tmp/cf.log 2>&1 &
+          CF_PID=$!
 
           TUNNEL_URL=""
-          for _ in $(seq 1 60); do
-            kill -0 "$TUNNEL_PID" 2>/dev/null || { cat cloudflared.log; exit 1; }
-            TUNNEL_URL=$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' cloudflared.log | head -n 1 || true)
-            if [ -n "$TUNNEL_URL" ]; then break; fi
-            if grep -q 'status 429\|error 429\|Too Many Requests' cloudflared.log; then
-              echo "::error::Cloudflare Quick Tunnel returned HTTP 429 (rate limit). Wait before retrying."
-              cat cloudflared.log
-              exit 1
-            fi
-            sleep 2
+          for i in $(seq 1 30); do
+            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1 || true)
+            [ -n "$TUNNEL_URL" ] && break
+            sleep 1
           done
+          test -n "$TUNNEL_URL" || { cat /tmp/cf.log; exit 1; }
 
-          if [ -z "$TUNNEL_URL" ]; then
-            echo "::error::Cloudflare Quick Tunnel URL was not created."
-            cat cloudflared.log
-            exit 1
-          fi
-
-          for _ in $(seq 1 30); do
-            curl -fsS --max-time 5 "$TUNNEL_URL/api/ping" >/dev/null && break
-            sleep 2
-          done
-          curl -fsS --max-time 10 "$TUNNEL_URL/api/ping" >/dev/null || { echo "::error::Tunnel URL is not reachable"; cat cloudflared.log; exit 1; }
-
+          echo "BACKEND_PID=$BACKEND_PID" >> "$GITHUB_ENV"
+          echo "CF_PID=$CF_PID" >> "$GITHUB_ENV"
           echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
-          echo "Cloudflare Quick Tunnel is reachable: $TUNNEL_URL"
+          echo "TUNNEL_URL=$TUNNEL_URL"
 
-      - name: Build static frontend
+      - name: Build frontend
         env:
           NEXT_PUBLIC_BACKEND_URL: ${{ steps.tunnel.outputs.tunnel_url }}
         run: |
-          set -euo pipefail
+          set -e
           test -n "$NEXT_PUBLIC_BACKEND_URL"
           cd frontend
           npm install
           npm run build
-          test -f out/index.html
+          test -d out
 
-      - uses: actions/upload-pages-artifact@v4
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
         with:
-          path: frontend/out
+          path: './frontend/out'
 
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
 
-      - name: Keep backend and Cloudflare Tunnel alive
-        if: success()
-        env:
-          PAGES_URL: ${{ steps.deployment.outputs.page_url }}
-          TUNNEL_URL: ${{ steps.tunnel.outputs.tunnel_url }}
+      - name: Keep alive
         run: |
-          set -euo pipefail
           cleanup() {
-            kill "${TUNNEL_PID:-}" "${BACKEND_PID:-}" 2>/dev/null || true
+            kill "${CF_PID:-}" "${BACKEND_PID:-}" 2>/dev/null || true
+            [ -f /tmp/openvpn.pid ] && sudo kill "$(cat /tmp/openvpn.pid)" 2>/dev/null || true
+            rm -f /tmp/client.ovpn /tmp/auth.txt
           }
           trap cleanup EXIT INT TERM
-
-          {
-            echo "### Деплой активен"
-            echo "- **Фронтенд:** $PAGES_URL"
-            echo "- **Cloudflare Tunnel / backend:** $TUNNEL_URL"
-            echo "- **Проверка API:** $TUNNEL_URL/api/ping"
-            echo "- **Остановка:** Cancel workflow"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          echo "Pages: $PAGES_URL"
-          echo "Cloudflare Tunnel: $TUNNEL_URL"
-          while kill -0 "$BACKEND_PID" 2>/dev/null && kill -0 "$TUNNEL_PID" 2>/dev/null; do sleep 10; done
-          echo "Backend or Cloudflare Tunnel stopped"
-          cat backend.log cloudflared.log || true
+          echo "PAGES_URL: ${{ steps.deployment.outputs.page_url }}"
+          echo "TUNNEL_URL: ${{ steps.tunnel.outputs.tunnel_url }}"
+          while kill -0 "${BACKEND_PID:-0}" 2>/dev/null && kill -0 "${CF_PID:-0}" 2>/dev/null; do
+            sleep 10
+          done
           exit 1
