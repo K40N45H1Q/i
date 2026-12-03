@@ -40,10 +40,26 @@ jobs:
           sudo install -m 0755 cloudflared /usr/local/bin/cloudflared
           cloudflared --version
 
-      - name: Start backend and Cloudflare Quick Tunnel
+      - name: Start backend and Cloudflare Named Tunnel
         id: tunnel
+        env:
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          CLOUDFLARE_TUNNEL_URL: ${{ vars.CLOUDFLARE_TUNNEL_URL }}
         run: |
           set -euo pipefail
+
+          if [ -z "$CLOUDFLARE_TUNNEL_TOKEN" ]; then
+            echo "::error::GitHub Actions secret CLOUDFLARE_TUNNEL_TOKEN is missing"
+            exit 1
+          fi
+          if [ -z "$CLOUDFLARE_TUNNEL_URL" ]; then
+            echo "::error::Set repository variable CLOUDFLARE_TUNNEL_URL to the public HTTPS hostname configured for this tunnel"
+            exit 1
+          fi
+          case "$CLOUDFLARE_TUNNEL_URL" in
+            https://*) ;;
+            *) echo "::error::CLOUDFLARE_TUNNEL_URL must start with https://"; exit 1 ;;
+          esac
 
           node backend/server.mjs > backend.log 2>&1 &
           BACKEND_PID=$!
@@ -56,31 +72,27 @@ jobs:
           done
           curl -fsS http://127.0.0.1:4000/api/ping >/dev/null || { cat backend.log; exit 1; }
 
-          cloudflared tunnel --url http://127.0.0.1:4000 --no-autoupdate --logfile cloudflared.log --loglevel info &
+          cloudflared tunnel run --no-autoupdate --token "$CLOUDFLARE_TUNNEL_TOKEN" > cloudflared.log 2>&1 &
           TUNNEL_PID=$!
           echo "TUNNEL_PID=$TUNNEL_PID" >> "$GITHUB_ENV"
 
           for _ in $(seq 1 60); do
             kill -0 "$TUNNEL_PID" 2>/dev/null || { cat cloudflared.log; exit 1; }
-            TUNNEL_URL=$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' cloudflared.log | head -n 1 || true)
-            if [ -n "$TUNNEL_URL" ]; then break; fi
+            if curl -fsS --max-time 5 "$CLOUDFLARE_TUNNEL_URL/api/ping" >/dev/null; then
+              break
+            fi
             sleep 2
           done
 
-          if [ -z "${TUNNEL_URL:-}" ]; then
-            echo "Cloudflare Quick Tunnel URL was not created:"
+          if ! curl -fsS --max-time 10 "$CLOUDFLARE_TUNNEL_URL/api/ping" >/dev/null; then
+            echo "::error::Named Tunnel is running, but its public hostname did not reach the backend."
+            echo "Check the Cloudflare Public Hostname route points to http://localhost:4000."
             cat cloudflared.log
             exit 1
           fi
 
-          for _ in $(seq 1 30); do
-            curl -fsS "$TUNNEL_URL/api/ping" >/dev/null && break
-            sleep 2
-          done
-          curl -fsS "$TUNNEL_URL/api/ping" >/dev/null || { echo "Tunnel URL is not reachable"; cat cloudflared.log; exit 1; }
-
-          echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
-          echo "Cloudflare Tunnel: $TUNNEL_URL"
+          echo "tunnel_url=$CLOUDFLARE_TUNNEL_URL" >> "$GITHUB_OUTPUT"
+          echo "Cloudflare Named Tunnel is reachable."
 
       - name: Build static frontend
         env:
