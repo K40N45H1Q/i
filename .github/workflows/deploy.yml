@@ -35,24 +35,8 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Build static frontend
-        run: |
-          set -e
-          cd frontend
-          npm install
-          npm run build
-          test -d out
-
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v4
-        with:
-          path: './frontend/out'
-
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
-
       - name: Start backend and open tunnel
+        id: tunnel
         run: |
           set -e
           node backend/server.mjs > backend.log 2>&1 &
@@ -94,30 +78,60 @@ jobs:
             sleep 1
           done
 
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "Failed to get tunnel URL. Tunnel log:"
+            cat tunnel.log || true
+            kill "$TUNNEL_PID" "$BACKEND_PID" 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "BACKEND_PID=$BACKEND_PID" >> "$GITHUB_ENV"
+          echo "TUNNEL_PID=$TUNNEL_PID" >> "$GITHUB_ENV"
+          echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
+          echo "Tunnel URL: $TUNNEL_URL"
+
+      - name: Build static frontend
+        env:
+          NEXT_PUBLIC_BACKEND_URL: ${{ steps.tunnel.outputs.tunnel_url }}
+        run: |
+          set -e
+          echo "Building frontend with NEXT_PUBLIC_BACKEND_URL=$NEXT_PUBLIC_BACKEND_URL"
+          test -n "$NEXT_PUBLIC_BACKEND_URL"
+          cd frontend
+          npm install
+          npm run build
+          test -d out
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: './frontend/out'
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Keep backend and tunnel alive
+        run: |
+          set -e
           cleanup() {
             kill "${TUNNEL_PID:-}" "${BACKEND_PID:-}" 2>/dev/null || true
           }
           trap cleanup EXIT INT TERM
 
-          if [ -z "$TUNNEL_URL" ]; then
-            echo "Failed to get tunnel URL. Tunnel log:"
-            cat tunnel.log || true
-            exit 1
-          fi
-
           echo "=========================================="
           echo "PAGES URL: ${{ steps.deployment.outputs.page_url }}"
-          echo "BACKEND TUNNEL URL: $TUNNEL_URL"
+          echo "BACKEND TUNNEL URL: ${{ steps.tunnel.outputs.tunnel_url }}"
           echo "=========================================="
 
           {
             echo "### Деплой активен"
             echo "- **Фронтенд (GitHub Pages):** ${{ steps.deployment.outputs.page_url }}"
-            echo "- **Временный бэкенд (через туннель):** \`$TUNNEL_URL\`"
+            echo "- **Временный бэкенд (через туннель):** \`${{ steps.tunnel.outputs.tunnel_url }}\`"
             echo "- **Остановка:** нажмите **Cancel workflow** в GitHub Actions"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          while kill -0 "$BACKEND_PID" 2>/dev/null && kill -0 "$TUNNEL_PID" 2>/dev/null; do
+          while kill -0 "${BACKEND_PID:-0}" 2>/dev/null && kill -0 "${TUNNEL_PID:-0}" 2>/dev/null; do
             sleep 10
           done
 
