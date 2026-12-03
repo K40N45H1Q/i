@@ -58,59 +58,74 @@ jobs:
           curl -fsSL --output cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
           sudo dpkg -i cloudflared.deb
 
-      - name: Start backend and try tunnel
+      - name: Start backend and keep tunnel alive
         run: |
           set -e
           node backend/server.mjs > backend.log 2>&1 &
           BACKEND_PID=$!
 
+          READY=0
           for i in $(seq 1 30); do
+            if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
+              echo "Backend exited early:"
+              cat backend.log
+              exit 1
+            fi
             if curl -fsS http://127.0.0.1:4000/api/ping > /dev/null 2>&1; then
-              echo "Backend is ready on port 4000"
+              echo "Backend is ready on http://127.0.0.1:4000"
+              READY=1
               break
             fi
             sleep 1
           done
 
+          if [ "$READY" -ne 1 ]; then
+            echo "Backend did not start in time:"
+            cat backend.log
+            exit 1
+          fi
+
           TUNNEL_URL=""
-          for attempt in 1 2 3; do
-            echo "Trying quick tunnel (attempt $attempt/3)..."
+          TUNNEL_PID=""
+
+          for attempt in 1 2 3 4 5; do
+            echo "Starting cloudflared tunnel (attempt $attempt/5)..."
             : > cloudflared.log
             cloudflared tunnel --url http://127.0.0.1:4000 > cloudflared.log 2>&1 &
             TUNNEL_PID=$!
 
-            for i in $(seq 1 20); do
+            for i in $(seq 1 25); do
+              if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+                break
+              fi
               TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' cloudflared.log | head -n 1 || true)
               if [ -n "$TUNNEL_URL" ]; then
-                break 2
+                break
               fi
               sleep 1
             done
 
+            if [ -n "$TUNNEL_URL" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              break
+            fi
+
+            echo "Attempt $attempt failed. Cloudflared log:"
+            cat cloudflared.log || true
             kill "$TUNNEL_PID" 2>/dev/null || true
-            cat cloudflared.log
-            sleep 3
+            TUNNEL_PID=""
+            TUNNEL_URL=""
+            sleep 4
           done
 
           cleanup() {
-            kill "${TUNNEL_PID:-}" "$BACKEND_PID" 2>/dev/null || true
+            kill "${TUNNEL_PID:-}" "${BACKEND_PID:-}" 2>/dev/null || true
           }
           trap cleanup EXIT INT TERM
 
           if [ -z "$TUNNEL_URL" ]; then
-            echo "WARNING: trycloudflare returned error (likely 503). Pages is deployed, tunnel is down."
-            {
-              echo "### Деплой на Pages выполнен, но туннель не поднялся"
-              echo "- **Фронтенд:** ${{ steps.deployment.outputs.page_url }}"
-              echo "- **Причина:** \`trycloudflare.com\` вернул ошибку (часто 503 на стороне Cloudflare)."
-            } >> "$GITHUB_STEP_SUMMARY"
+            echo "Failed to get tunnel URL."
             exit 1
           fi
-
-          # Запускаем живой туннель с полученным URL в фоне до отмены workflow
-          : > cloudflared.log
-          cloudflared tunnel --url http://127.0.0.1:4000 > cloudflared.log 2>&1 &
-          TUNNEL_PID=$!
 
           echo "=========================================="
           echo "PAGES URL: ${{ steps.deployment.outputs.page_url }}"
@@ -124,4 +139,9 @@ jobs:
             echo "- **Остановка:** нажмите **Cancel workflow** в GitHub Actions"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          tail -f /dev/null
+          while kill -0 "$BACKEND_PID" 2>/dev/null && kill -0 "$TUNNEL_PID" 2>/dev/null; do
+            sleep 10
+          done
+
+          echo "Backend or tunnel process stopped."
+          exit 1
