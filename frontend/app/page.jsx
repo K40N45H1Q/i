@@ -56,7 +56,8 @@ export default function HomePage() {
           setChats(list);
           setActive(list[0].id);
           setApiKey(localStorage.getItem(API_KEY) || '');
-          setModel(localStorage.getItem(MODEL_KEY) || DEFAULT_MODEL);
+          const savedModel = localStorage.getItem(MODEL_KEY) || DEFAULT_MODEL;
+          setModel(ALLOWED_MODELS.has(savedModel) ? savedModel : DEFAULT_MODEL);
           setBackendReady(true);
           return;
         } catch {
@@ -178,7 +179,7 @@ export default function HomePage() {
   };
   const saveSettings = () => {
     const key = draftKey.trim();
-    const name = draftModel.trim() || DEFAULT_MODEL;
+    const name = ALLOWED_MODELS.has(draftModel.trim()) ? draftModel.trim() : DEFAULT_MODEL;
     setApiKey(key);
     setModel(name);
     localStorage.setItem(API_KEY, key);
@@ -310,7 +311,7 @@ export default function HomePage() {
         <label className="mb-2 mt-5 block text-[9px] font-semibold tracking-widest text-slate-400" htmlFor="gemini-model">МОДЕЛЬ GEMINI</label>
         <div className="relative">
           <select className="w-full appearance-none rounded-xl border border-slate-700 bg-slate-950/70 px-3 py-3 pr-10 text-base text-slate-100 outline-none transition focus:border-cyan-300/60 disabled:cursor-wait disabled:opacity-60" id="gemini-model" value={draftModel} onChange={event => setDraftModel(event.target.value)} disabled={modelsLoading || !models.length}>
-            {!models.some(item => item.id === draftModel) && draftModel && <option value={draftModel}>{draftModel} (текущая)</option>}
+            {ALLOWED_MODELS.has(draftModel) && !models.some(item => item.id === draftModel) && <option value={draftModel}>{draftModel}</option>}
             {models.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
           </select>
           <ArrowUpRight size={15} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 rotate-45 text-cyan-200" />
