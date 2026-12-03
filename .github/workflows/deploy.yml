@@ -73,8 +73,9 @@ jobs:
         id: tunnel
         run: |
           set -e
-          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" -o /usr/local/bin/cloudflared
+          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-linux-386" -o /usr/local/bin/cloudflared
           chmod +x /usr/local/bin/cloudflared
+          cloudflared --version
 
           node backend/server.mjs > /tmp/backend.log 2>&1 &
           BACKEND_PID=$!
