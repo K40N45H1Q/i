@@ -1,4 +1,4 @@
-name: Deploy Pages and Tunnel
+name: Deploy Pages and Bore Tunnel
 
 permissions:
   contents: read
@@ -6,7 +6,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: "ghpages-tunnel-deploy"
+  group: "ghpages-bore-deploy"
   cancel-in-progress: true
 
 on:
@@ -35,14 +35,17 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Install cloudflared
+      - name: Install bore
         run: |
           set -e
-          curl -fsSL --output cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
-          sudo dpkg -i cloudflared.deb
-          cloudflared --version
+          BORE_TAG=$(curl -fsSL https://api.github.com/repos/ekzhang/bore/releases/latest | grep -oE '"tag_name":\s*"v[^"]+"' | head -n 1 | cut -d '"' -f 4)
+          test -n "$BORE_TAG"
+          curl -fsSL "https://github.com/ekzhang/bore/releases/download/${BORE_TAG}/bore-${BORE_TAG}-x86_64-unknown-linux-musl.tar.gz" -o bore.tar.gz
+          tar -xzf bore.tar.gz bore
+          sudo mv bore /usr/local/bin/bore
+          bore --version
 
-      - name: Start backend and cloudflared tunnel
+      - name: Start backend and bore tunnel
         id: tunnel
         run: |
           set -e
@@ -71,8 +74,8 @@ jobs:
             exit 1
           fi
 
-          : > cloudflared.log
-          cloudflared tunnel --url http://127.0.0.1:4000 --no-autoupdate > cloudflared.log 2>&1 &
+          : > bore.log
+          bore local 4000 --to bore.pub > bore.log 2>&1 &
           TUNNEL_PID=$!
 
           TUNNEL_URL=""
@@ -80,16 +83,17 @@ jobs:
             if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
               break
             fi
-            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' cloudflared.log | head -n 1 || true)
-            if [ -n "$TUNNEL_URL" ]; then
+            ADDR=$(grep -oE 'bore\.pub:[0-9]+' bore.log | head -n 1 || true)
+            if [ -n "$ADDR" ]; then
+              TUNNEL_URL="http://$ADDR"
               break
             fi
             sleep 1
           done
 
           if [ -z "$TUNNEL_URL" ]; then
-            echo "Failed to get cloudflared URL. Log:"
-            cat cloudflared.log || true
+            echo "Failed to get bore tunnel URL. Log:"
+            cat bore.log || true
             kill "$TUNNEL_PID" "$BACKEND_PID" 2>/dev/null || true
             exit 1
           fi
@@ -97,7 +101,7 @@ jobs:
           echo "BACKEND_PID=$BACKEND_PID" >> "$GITHUB_ENV"
           echo "TUNNEL_PID=$TUNNEL_PID" >> "$GITHUB_ENV"
           echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
-          echo "Cloudflared URL: $TUNNEL_URL"
+          echo "Bore Tunnel URL: $TUNNEL_URL"
 
       - name: Build static frontend
         env:
@@ -120,7 +124,7 @@ jobs:
         id: deployment
         uses: actions/deploy-pages@v4
 
-      - name: Keep backend and cloudflared alive
+      - name: Keep backend and bore alive
         run: |
           set -e
           cleanup() {
@@ -130,13 +134,13 @@ jobs:
 
           echo "=========================================="
           echo "PAGES URL: ${{ steps.deployment.outputs.page_url }}"
-          echo "CLOUDFLARED URL: ${{ steps.tunnel.outputs.tunnel_url }}"
+          echo "BORE TUNNEL URL: ${{ steps.tunnel.outputs.tunnel_url }}"
           echo "=========================================="
 
           {
             echo "### Деплой активен"
             echo "- **Фронтенд (GitHub Pages):** ${{ steps.deployment.outputs.page_url }}"
-            echo "- **Бэкенд (Cloudflare Tunnel):** \`${{ steps.tunnel.outputs.tunnel_url }}\`"
+            echo "- **Бэкенд (bore):** \`${{ steps.tunnel.outputs.tunnel_url }}\`"
             echo "- **Остановка:** нажмите **Cancel workflow** в GitHub Actions"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -144,6 +148,6 @@ jobs:
             sleep 10
           done
 
-          echo "Backend or cloudflared stopped. Log:"
-          cat cloudflared.log || true
+          echo "Backend or bore tunnel stopped. Log:"
+          cat bore.log || true
           exit 1
