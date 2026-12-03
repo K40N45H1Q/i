@@ -9,7 +9,7 @@ const CHAT_KEY = 'nova-chats';
 const API_KEY = 'nova-gemini-key';
 const MODEL_KEY = 'nova-gemini-model';
 const DEFAULT_MODEL = 'gemini-3.8-flash';
-const BACKEND_URL = (process.env.NEXT_PUBLIC_BACKEND_URL || '').replace(/\\/$/, '');
+const BACKEND_URL = (process.env.NEXT_PUBLIC_BACKEND_URL || '').replace(/\/$/, '');
 const makeChat = () => ({ id: crypto.randomUUID(), title: 'Новый диалог', messages: [], updated: Date.now() });
 
 export default function HomePage() {
