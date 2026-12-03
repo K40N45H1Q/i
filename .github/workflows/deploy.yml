@@ -52,13 +52,7 @@ jobs:
         id: deployment
         uses: actions/deploy-pages@v4
 
-      - name: Install cloudflared
-        run: |
-          set -e
-          curl -fsSL --output cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
-          sudo dpkg -i cloudflared.deb
-
-      - name: Start backend and keep tunnel alive
+      - name: Start backend and open tunnel
         run: |
           set -e
           node backend/server.mjs > backend.log 2>&1 &
@@ -85,36 +79,19 @@ jobs:
             exit 1
           fi
 
+          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -R 80:127.0.0.1:4000 nokey@localhost.run > tunnel.log 2>&1 &
+          TUNNEL_PID=$!
+
           TUNNEL_URL=""
-          TUNNEL_PID=""
-
-          for attempt in 1 2 3 4 5; do
-            echo "Starting cloudflared tunnel (attempt $attempt/5)..."
-            : > cloudflared.log
-            cloudflared tunnel --url http://127.0.0.1:4000 > cloudflared.log 2>&1 &
-            TUNNEL_PID=$!
-
-            for i in $(seq 1 25); do
-              if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-                break
-              fi
-              TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' cloudflared.log | head -n 1 || true)
-              if [ -n "$TUNNEL_URL" ]; then
-                break
-              fi
-              sleep 1
-            done
-
-            if [ -n "$TUNNEL_URL" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
+          for i in $(seq 1 30); do
+            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
               break
             fi
-
-            echo "Attempt $attempt failed. Cloudflared log:"
-            cat cloudflared.log || true
-            kill "$TUNNEL_PID" 2>/dev/null || true
-            TUNNEL_PID=""
-            TUNNEL_URL=""
-            sleep 4
+            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.(lhr\.life|localhost\.run)' tunnel.log | head -n 1 || true)
+            if [ -n "$TUNNEL_URL" ]; then
+              break
+            fi
+            sleep 1
           done
 
           cleanup() {
@@ -123,7 +100,8 @@ jobs:
           trap cleanup EXIT INT TERM
 
           if [ -z "$TUNNEL_URL" ]; then
-            echo "Failed to get tunnel URL."
+            echo "Failed to get tunnel URL. Tunnel log:"
+            cat tunnel.log || true
             exit 1
           fi
 
