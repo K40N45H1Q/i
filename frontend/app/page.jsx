@@ -125,35 +125,40 @@ export default function HomePage() {
         }
 
         const working = [];
-        for (const candidate of candidates) {
-          if (controller.signal.aborted) return;
-          const testController = new AbortController();
-          const abortTest = setTimeout(() => testController.abort(), 15000);
-          const abortParent = () => testController.abort();
-          controller.signal.addEventListener('abort', abortParent, { once: true });
-          try {
-            const started = performance.now();
-            const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(candidate.id) + ':generateContent', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-              body: JSON.stringify({
-                contents: [{ role: 'user', parts: [{ text: 'Reply with exactly: OK' }] }],
-                generationConfig: { maxOutputTokens: 8, temperature: 0 }
-              }),
-              signal: testController.signal,
-              cache: 'no-store'
-            });
-            const data = await response.json();
-            const answer = data.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('').trim();
-            if (response.ok && answer) working.push({ ...candidate, latency: Math.round(performance.now() - started) });
-          } catch {
-            if (controller.signal.aborted) return;
-          } finally {
-            clearTimeout(abortTest);
-            controller.signal.removeEventListener('abort', abortParent);
+        let nextIndex = 0;
+        const testNextModel = async () => {
+          while (!controller.signal.aborted) {
+            const candidate = candidates[nextIndex++];
+            if (!candidate) return;
+            const testController = new AbortController();
+            const abortTest = setTimeout(() => testController.abort(), 15000);
+            const abortParent = () => testController.abort();
+            controller.signal.addEventListener('abort', abortParent, { once: true });
+            try {
+              const started = performance.now();
+              const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(candidate.id) + ':generateContent', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+                body: JSON.stringify({
+                  contents: [{ role: 'user', parts: [{ text: 'Reply with exactly: OK' }] }],
+                  generationConfig: { maxOutputTokens: 8, temperature: 0 }
+                }),
+                signal: testController.signal,
+                cache: 'no-store'
+              });
+              const data = await response.json();
+              const answer = data.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('').trim();
+              if (response.ok && answer) working.push({ ...candidate, latency: Math.round(performance.now() - started) });
+            } catch {
+              if (controller.signal.aborted) return;
+            } finally {
+              clearTimeout(abortTest);
+              controller.signal.removeEventListener('abort', abortParent);
+            }
+            setModelsProgress(progress => ({ ...progress, done: progress.done + 1 }));
           }
-          setModelsProgress(progress => ({ ...progress, done: progress.done + 1 }));
-        }
+        };
+        await Promise.all(Array.from({ length: Math.min(3, candidates.length) }, () => testNextModel()));
 
         if (!controller.signal.aborted) {
           working.sort((a, b) => a.label.localeCompare(b.label));
