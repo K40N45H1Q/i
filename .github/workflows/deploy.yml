@@ -121,8 +121,8 @@ jobs:
               cat /tmp/lhr.log || true
               exit 1
             fi
-            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.(lhr\.life|lifo\.run|localhost\.run)' /tmp/lhr.log \
-              | grep -vE '^https://(admin|www)\.localhost\.run$' \
+            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\\.(lhr\\.life|lifo\\.run|localhost\\.run)' /tmp/lhr.log \
+              | grep -vE '^https://(admin|www)\\.localhost\\.run$' \
               | head -n 1 || true)
             if [ -n "$TUNNEL_URL" ]; then
               break
@@ -160,6 +160,9 @@ jobs:
         with:
           name: github-pages-${{ github.run_attempt }}
           path: './frontend/out'
+
+      - name: Wait for Pages artifact registration
+        run: sleep 10
 
       - name: Deploy to GitHub Pages
         id: deployment
