@@ -10,18 +10,20 @@ on:
 
 jobs:
   tunnel:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install cloudflared from local .deb
+      - name: Install cloudflared from local .tgz
         run: |
           set -euo pipefail
-          test -f ./cloudflared-linux-386.deb
-          sudo dpkg --add-architecture i386
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ./cloudflared-linux-386.deb
+          test -f ./cloudflared-darwin-amd64.tgz
+          tar -xzf ./cloudflared-darwin-amd64.tgz -C /tmp
+          CF_BIN=$(find /tmp -type f -name "cloudflared" -perm +111 | head -n 1)
+          test -n "$CF_BIN"
+          chmod +x "$CF_BIN"
+          sudo mv "$CF_BIN" /usr/local/bin/cloudflared
           cloudflared --version
 
       - name: Start quick tunnel
@@ -48,8 +50,10 @@ jobs:
           fi
 
           echo "Туннель запущен: $TUNNEL_URL"
-          echo "### CF Tunnel активен" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **URL:** \`$TUNNEL_URL\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Target:** \`$LOCAL_URL\`" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### CF Tunnel активен"
+            echo "- **URL:** \`$TUNNEL_URL\`"
+            echo "- **Target:** \`$LOCAL_URL\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
           wait "$CF_PID"
