@@ -129,15 +129,15 @@ export default function PythonEditorPage() {
           ['zip', 'zip($1)', 'Объединить последовательности'],
           ['list', 'list($1)', 'Создать список'],
           ['dict', 'dict($1)', 'Создать словарь'],
-          ['def', 'def ${1:name}(${2:args}):\\n    $0', 'Объявить функцию'],
-          ['class', 'class ${1:Name}:\\n    $0', 'Объявить класс'],
-          ['if', 'if ${1:condition}:\\n    $0', 'Условие'],
-          ['for', 'for ${1:item} in ${2:items}:\\n    $0', 'Цикл for'],
-          ['while', 'while ${1:condition}:\\n    $0', 'Цикл while'],
-          ['try', 'try:\\n    $1\\nexcept ${2:Exception} as ${3:error}:\\n    $0', 'Обработка исключений'],
+          ['def', 'def ${1:name}(${2:args}):\n    $0', 'Объявить функцию'],
+          ['class', 'class ${1:Name}:\n    $0', 'Объявить класс'],
+          ['if', 'if ${1:condition}:\n    $0', 'Условие'],
+          ['for', 'for ${1:item} in ${2:items}:\n    $0', 'Цикл for'],
+          ['while', 'while ${1:condition}:\n    $0', 'Цикл while'],
+          ['try', 'try:\n    $1\nexcept ${2:Exception} as ${3:error}:\n    $0', 'Обработка исключений'],
           ['import', 'import ${1:module}', 'Импорт модуля'],
           ['from', 'from ${1:module} import ${2:name}', 'Импорт имени из модуля'],
-          ['async def', 'async def ${1:name}(${2:args}):\\n    $0', 'Асинхронная функция']
+          ['async def', 'async def ${1:name}(${2:args}):\n    $0', 'Асинхронная функция']
         ].map(([label, insertText, documentation]) => ({
           label,
           kind: monaco.languages.CompletionItemKind.Snippet,
