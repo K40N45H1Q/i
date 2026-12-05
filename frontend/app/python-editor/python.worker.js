@@ -41,10 +41,10 @@ self.onmessage = async event => {
     try {
       const runtime = await initialize();
       runtime.setStdout({
-        batched: text => self.postMessage({ type: 'output', text: text + '\\n' })
+        batched: text => self.postMessage({ type: 'output', text: text + '\n' })
       });
       runtime.setStderr({
-        batched: text => self.postMessage({ type: 'output', text: text + '\\n' })
+        batched: text => self.postMessage({ type: 'output', text: text + '\n' })
       });
       await runtime.runPythonAsync(String(message.code || ''));
       self.postMessage({ type: 'done', ok: true });
